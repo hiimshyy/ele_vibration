@@ -246,6 +246,7 @@ class SocketIOClient:
         self._stop = False
         self._ws = None
         self._state = {}  # sn -> dict thô đã gộp
+        self.last_packet = None
 
     def _ws_url(self) -> str:
         parts = urlsplit(self.url)
@@ -318,6 +319,7 @@ class SocketIOClient:
             return
         merged = self._state.setdefault(sn, {})
         merged.update(data)
+        self.last_packet = packet
         self.on_data(sn, level, merged)
 
     def run_forever(self, reconnect: float = 3.0) -> None:
