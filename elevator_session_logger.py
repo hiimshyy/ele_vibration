@@ -14,19 +14,32 @@ Hai nguồn, cùng một kết nối Socket.IO tới iot_core:
               8465-<car>  tầng thô 1-based (1=B -> floor_index = raw - 1)
               8467-<car>  bằng tầng (bit 14)
               8471-<car>  CTB input (bit2=overload, bit3=door_fully_open, bit4=door_fully_closed)
-              8472-<car>  đầu ra cửa (bit5=opening, bit6=closing, bit12=up, bit13=down)
+              8472-<car>  đầu ra cửa (bit5=opening, bit6=closing)
               8473-<car>  tốc độ chạy (mm/s, không chia)
               8480-<car>  trạng thái (bit0=lên, bit1=xuống, bit2=chạy, bit3=bảo trì,
                                       bit5=lỗi, bit6=khóa, bit7=cháy, bit11=độc lập)
               8481-<car>  dòng điện (signed 16-bit bù hai)
               8482-<car>  điện áp (unsigned 16-bit)
-              12288/12290 thống kê lỗi và mã lỗi gần nhất (nếu có)
+              12288/12290 thống kê lỗi và mã lỗi gần nhất. iot_core hiện KHÔNG publish
+                          khối 0x3000+ (kiểm gói full 2026-11-17), nên các trường này là null.
 
-Phát hiện phiên (máy trạng thái):
-  - Mặc định NGUONG_CHAY=0.0: mở khi bit2=1, đóng khi bit2=0 (khớp CabinTimeline).
+Nhịp dữ liệu controller (iot_core đã ở mức tối đa; đo live 2026-11-17, 10 phút):
+  gói ~0.9 s/lần (trung vị); khi chạy mỗi cabin có mẫu mới ~1 s/lần, tối đa ~4.7 s.
+  Khi đứng yên iot_core chỉ gửi lúc có thay đổi, có thể im lặng hàng phút.
+  Vì vậy mốc mở/đóng phiên là mốc *phát hiện*, trễ hơn mốc thật tối đa một khoảng
+  start_uncertainty_s / stop_uncertainty_s; các trường *_max là max trên các mẫu đã lấy,
+  không phải đỉnh thật.
+
+Phát hiện phiên (máy trạng thái IDLE -> RUNNING -> CLOSING -> SETTLING -> IDLE):
+  - Mặc định NGUONG_CHAY=0.0: mở khi bit2=1, dừng khi bit2=0 (khớp CabinTimeline).
   - Nếu đặt --nguong-chay > 0: đòi hỏi thêm speed > nguong_chay.
+  - CLOSING (post-roll): còn nhận mẫu rung "post"; bit2=1 trở lại thì gộp vào chuyến.
+  - SETTLING (--floor-settle): chỉ đọc tiếp tầng/chiều cao vì 8465 có thể đổi sau khi dừng;
+    chuyến mới bắt đầu thì chốt phiên cũ ngay.
+  - floor_from/height_from lấy từ mẫu controller "đứng yên" gần nhất trước chuyến.
   - Lọc rác: thời lượng < MIN_DURATION thì bỏ (trừ forced=True khi mất kết nối).
-  - Pre-roll/post-roll: giữ thêm vài giây mẫu rung trước/sau phiên.
+  - Pha mẫu rung: pre | start_window | run | stop_window | post. *_window là vùng không
+    chắc cabin đang chạy hay đứng (giữa hai mẫu controller có trạng thái khác nhau).
 
 Lưu: mỗi phiên một JSON + một index.csv tổng hợp. Chỉ ghi phiên chạy.
 
@@ -68,6 +81,10 @@ MIN_DURATION = 1.5     # s — phiên ngắn hơn bị loại (jog/releveling)
 T_DEBOUNCE = 0.8       # s — gộp khoảng dừng ngắn trong post-roll
 PRE_ROLL_S = 2.0
 POST_ROLL_S = 2.0
+# Hai giá trị dưới theo khoảng cách lớn nhất giữa hai mẫu controller khi đang chạy, đo live
+# 2026-11-17: 4.3 s (car 1) / 4.7 s (car 2).
+FLOOR_SETTLE_S = 5.0      # s — sau khi dừng, đọc tiếp 8465/8464 để chốt tầng đến
+START_WINDOW_MAX_S = 5.0  # s — giới hạn vùng start_window giữ thêm trong pre-roll
 
 TICK_INTERVAL = 0.2    # s — nhịp kiểm tra deadline đóng phiên
 
@@ -279,20 +296,41 @@ def _vib_sample(t_iso, t_ms, ts_utc, decoded, phase):
 # Quản lý phiên
 # ---------------------------------------------------------------------------
 
-IDLE, RUNNING, CLOSING = "IDLE", "RUNNING", "CLOSING"
+IDLE, RUNNING, CLOSING, SETTLING = "IDLE", "RUNNING", "CLOSING", "SETTLING"
+
+SESSION_FLAG_NAMES = ("maintenance", "fault", "parking", "fire", "independent", "overload")
+
+
+def _ms(dt) -> int:
+    return int(dt.timestamp() * 1000)
+
+
+def _first_not_none(*values):
+    for v in values:
+        if v is not None:
+            return v
+    return None
 
 
 class SessionManager:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.floor_min = getattr(cfg, "floor_min", FLOOR_MIN)
+        self.floor_max = getattr(cfg, "floor_max", FLOOR_MAX)
+        self.floor_settle = float(getattr(cfg, "floor_settle", FLOOR_SETTLE_S))
+        self.start_window_max = float(getattr(cfg, "start_window_max", START_WINDOW_MAX_S))
         self.lock = threading.Lock()
         self.state = IDLE
         self.session = None
         self.start_dt = None
         self.stop_dt = None
-        self.close_deadline = None  # time.monotonic()
-        self.vib_ring = deque()     # (recv_monotonic, t_iso, t_ms, ts_utc, decoded) cho pre-roll
-        self.seen_stopped = False   # đã thấy trạng thái dừng kể từ khi kết nối?
+        self.post_deadline = None    # time.monotonic(): hết post-roll / cửa sổ gộp chuyến
+        self.settle_deadline = None  # time.monotonic(): hết chờ tầng ổn định -> chốt phiên
+        self.vib_ring = deque()      # (recv_monotonic, t_iso, t_ms, ts_utc, decoded) cho pre-roll
+        self.seen_stopped = False    # đã thấy trạng thái dừng kể từ khi kết nối?
+        self.last_stopped_ms = None  # t_ms của mẫu controller "đứng yên" gần nhất
+        self.last_stopped_ctrl = None
+        self.last_running_ms = None  # t_ms của mẫu controller "đang chạy" gần nhất trong phiên
         self.last_run_number = None
         os.makedirs(cfg.outdir, exist_ok=True)
         self.index_path = os.path.join(cfg.outdir, "index.csv")
@@ -309,38 +347,38 @@ class SessionManager:
     def on_vibration(self, merged, now=None, mono=None):
         now_dt = now if now is not None else datetime.now()
         t_iso = now_dt.isoformat(timespec="milliseconds")
-        t_ms = int(now_dt.timestamp() * 1000)
+        t_ms = _ms(now_dt)
         decoded = decode_vibration(merged)
         ts_utc = merged.get("TS")
         with self.lock:
             mono_now = mono if mono is not None else time.monotonic()
-            # luôn nạp ring cho pre-roll, cắt theo PRE_ROLL_S
+            self._advance(mono_now, now_dt)
+            # ring giữ đủ cho pre-roll + vùng start_window tối đa
             self.vib_ring.append((mono_now, t_iso, t_ms, ts_utc, decoded))
-            cutoff = mono_now - self.cfg.pre_roll
+            cutoff = mono_now - (self.cfg.pre_roll + self.start_window_max)
             while self.vib_ring and self.vib_ring[0][0] < cutoff:
                 self.vib_ring.popleft()
-            if self.session is not None and self.state in (RUNNING, CLOSING):
-                if self.state == CLOSING and self.close_deadline is not None \
-                        and mono_now > self.close_deadline:
-                    return
-                phase = "run" if self.state == RUNNING else "post"
-                self.session["vibration"].append(
-                    _vib_sample(t_iso, t_ms, ts_utc, decoded, phase))
+            if self.state == RUNNING:
+                phase = "run"
+            elif self.state == CLOSING:
+                phase = "post"
+            else:  # IDLE hoặc SETTLING (đã hết post-roll): không gắn vào phiên
+                return
+            self.session["vibration"].append(
+                _vib_sample(t_iso, t_ms, ts_utc, decoded, phase))
 
     def on_elevator(self, merged, now=None, mono=None, packet_data=None):
         if packet_data is not None and not packet_touches_car(packet_data, self.cfg.car):
             return
         now_dt = now if now is not None else datetime.now()
         mono_now = mono if mono is not None else time.monotonic()
-        floor_min = getattr(self.cfg, "floor_min", FLOOR_MIN)
-        floor_max = getattr(self.cfg, "floor_max", FLOOR_MAX)
-        ctrl = decode_elevator(merged, self.cfg.car, floor_min=floor_min, floor_max=floor_max)
+        t_ms = _ms(now_dt)
+        ctrl = decode_elevator(merged, self.cfg.car,
+                               floor_min=self.floor_min, floor_max=self.floor_max)
         if ctrl is None:
             return
         with self.lock:
-            if self.state == CLOSING and self.close_deadline is not None \
-                    and mono_now >= self.close_deadline:
-                self._finalize(self.stop_dt or now_dt)
+            self._advance(mono_now, now_dt)
 
             if self.cfg.nguong_chay <= 0:
                 is_moving = ctrl["running"]
@@ -348,32 +386,33 @@ class SessionManager:
             else:
                 is_moving = ctrl["running"] and ctrl["speed_mm_s"] > self.cfg.nguong_chay
                 is_stopped = (not ctrl["running"]) and ctrl["speed_mm_s"] <= SPEED_ZERO
-            if is_stopped:
-                self.seen_stopped = True
+
+            if self.state == SETTLING and is_moving:
+                # chuyến mới bắt đầu trước khi hết thời gian chờ tầng: chốt phiên cũ trước
+                self._finalize(self.stop_dt)
 
             if self.state == IDLE:
                 if is_moving:
-                    self._open(now_dt, ctrl)
+                    self._open(now_dt, t_ms, ctrl)
             elif self.state == RUNNING:
                 self._track(ctrl)
                 if is_stopped:
-                    self.state = CLOSING
-                    self.stop_dt = now_dt
-                    self.close_deadline = mono_now + max(
-                        self.cfg.post_roll, T_DEBOUNCE)
+                    self._begin_close(now_dt, t_ms, mono_now)
             elif self.state == CLOSING:
                 self._track(ctrl)
-                if is_moving:  # chạy tiếp -> gộp lại, hủy đóng
-                    self.state = RUNNING
-                    self.stop_dt = None
-                    self.close_deadline = None
+                if is_moving:  # chạy tiếp trong cửa sổ gộp -> cùng một chuyến
+                    self._resume()
+            elif self.state == SETTLING:
+                self._track_position(ctrl)
 
-            # ghi mẫu trạng thái vào phiên (sau khi máy trạng thái có thể vừa mở phiên,
-            # để điểm mở phiên cũng được lưu)
+            # ghi mẫu trạng thái vào phiên (sau máy trạng thái để điểm mở phiên cũng được lưu)
             if self.session is not None:
+                if is_moving:
+                    self.last_running_ms = t_ms
+                    self.session["n_ctrl_run"] += 1
                 self.session["controller"].append({
                     "t": now_dt.isoformat(timespec="milliseconds"),
-                    "t_ms": int(now_dt.timestamp() * 1000),
+                    "t_ms": t_ms,
                     "raw_2120": ctrl["raw_2120"],
                     "running": ctrl["running"],
                     "dir": ctrl["dir"],
@@ -391,79 +430,146 @@ class SessionManager:
                     "run_number": ctrl["run_number"],
                 })
 
+            if is_stopped:
+                self.seen_stopped = True
+                self.last_stopped_ms = t_ms
+                self.last_stopped_ctrl = ctrl
+
     def on_connect(self):
         with self.lock:
+            # cabin có thể đã di chuyển trong lúc mất kết nối
             self.seen_stopped = False
+            self.last_stopped_ms = None
+            self.last_stopped_ctrl = None
 
     def on_disconnect(self, exc, now=None):
         with self.lock:
             print(f"Mất kết nối: {exc}", file=sys.stderr, flush=True)
-            if self.session is not None:
-                # đóng phiên dở, đánh dấu incomplete và gắn cờ REGISTER_GAP
+            if self.session is None:
+                return
+            if self.state == RUNNING:
+                # chưa thấy dừng: chuyến bị cắt cụt -> incomplete + REGISTER_GAP
                 self.session["incomplete"] = True
                 self.session["traffic_flags"] |= TrafficFlag.REGISTER_GAP
-                end = self.stop_dt or (now if now is not None else datetime.now())
-                self._finalize(end, forced=True)
+                self._finalize(now if now is not None else datetime.now(), forced=True)
+            else:
+                # CLOSING/SETTLING: đã thấy dừng nên chuyến trọn vẹn, chỉ mất phần chờ tầng
+                self._finalize(self.stop_dt)
 
     # ---- nhịp kiểm tra deadline (chạy ở thread ticker) ----
 
     def tick(self, now=None, mono=None):
         with self.lock:
             mono_now = mono if mono is not None else time.monotonic()
-            if self.state == CLOSING and self.close_deadline is not None \
-                    and mono_now >= self.close_deadline:
-                now_dt = now if now is not None else datetime.now()
-                self._finalize(self.stop_dt or now_dt)
+            self._advance(mono_now, now if now is not None else datetime.now())
 
     # ---- nội bộ (gọi khi đã giữ lock) ----
 
-    def _open(self, now_dt, ctrl):
+    def _advance(self, mono_now, now_dt):
+        """Theo thời gian: CLOSING -> SETTLING khi hết post-roll, SETTLING -> chốt phiên."""
+        if self.state == CLOSING and mono_now >= self.post_deadline:
+            self.state = SETTLING
+        if self.state == SETTLING and mono_now >= self.settle_deadline:
+            self._finalize(self.stop_dt or now_dt)
+
+    def _open(self, now_dt, t_ms, ctrl):
         sid = now_dt.strftime("%Y-%m-%dT%H-%M-%S")
-        start_ms = int(now_dt.timestamp() * 1000)
         self.start_dt = now_dt
+        # Tầng/chiều cao xuất phát lấy từ mẫu đứng yên gần nhất: mẫu "đang chạy" đầu tiên
+        # có thể tới khi cabin đã qua 1-2 tầng (mỗi cabin chỉ có mẫu mới ~5-6 s/lần).
+        ref = self.last_stopped_ctrl or {}
+        floor_from = _first_not_none(ref.get("floor"), ctrl["floor"])
+        height_from = _first_not_none(ref.get("height_cm"), ctrl["height_cm"])
+
+        # Vùng start_window = (mẫu đứng yên gần nhất, mốc phát hiện chạy], tối đa START_WINDOW_MAX.
+        pre_ms = int(self.cfg.pre_roll * 1000)
+        if self.last_stopped_ms is not None:
+            window_lo = max(self.last_stopped_ms, t_ms - int(self.start_window_max * 1000))
+            start_uncertainty = round((t_ms - self.last_stopped_ms) / 1000.0, 3)
+        else:
+            window_lo = None
+            start_uncertainty = None
+
         self.session = {
             "session_id": sid,
             "car": self.cfg.car,
             "direction": ctrl["dir"],
-            "start_ms": start_ms,
+            "start_ms": t_ms,
             "end_ms": None,
             "start_local": now_dt.isoformat(timespec="milliseconds"),
             "end_local": None,
             "duration_s": None,
+            "start_uncertainty_s": start_uncertainty,
+            "stop_uncertainty_s": None,
+            "n_ctrl_run": 0,
             "speed_max_mm_s": ctrl["speed_mm_s"],
             "current_max_abs": (
                 abs(ctrl["current_raw"]) if ctrl["current_raw"] is not None else None
             ),
             "voltage_max": ctrl["voltage_raw"],
-            "floor_from": ctrl["floor"],
-            "floor_from_label": ctrl["floor_label"],
+            "floor_from": floor_from,
+            "floor_from_label": format_floor_label(floor_from),
             "floor_to": ctrl["floor"],
             "floor_to_label": ctrl["floor_label"],
-            "height_from_cm": ctrl["height_cm"],
+            "height_from_cm": height_from,
             "height_to_cm": ctrl["height_cm"],
             "run_number_start": ctrl["run_number"],
             "run_number": ctrl["run_number"],
             "run_counter_delta": None,
             "pre_roll_s": self.cfg.pre_roll,
             "post_roll_s": self.cfg.post_roll,
-            "flags": {
-                "maintenance": ctrl["maintenance"],
-                "fault": ctrl["fault"],
-                "parking": ctrl["parking"],
-                "fire": ctrl["fire"],
-                "independent": ctrl["independent"],
-                "overload": ctrl["overload"],
-            },
+            "floor_settle_s": self.floor_settle,
+            "flags": {name: ctrl[name] for name in SESSION_FLAG_NAMES},
             "traffic_flags": _ctrl_traffic_flags(ctrl),
+            # 12288/12290: iot_core hiện không publish -> null; tự có giá trị nếu được bổ sung
+            "fault": {
+                "total_start": ctrl["fault_total"],
+                "total_end": ctrl["fault_total"],
+                "current_end": ctrl["fault_current"],
+                "latest_code_end": ctrl["latest_fault_code"],
+            },
             "incomplete": not self.seen_stopped,  # vào giữa chuyến lúc khởi động
             "vibration": [],
             "controller": [],
         }
-        # nạp pre-roll từ ring
-        for _mono, t_iso, t_ms, ts_utc, decoded in self.vib_ring:
-            self.session["vibration"].append(
-                _vib_sample(t_iso, t_ms, ts_utc, decoded, "pre"))
+        # nạp pre-roll / start_window từ ring
+        for _mono, v_iso, v_ms, ts_utc, decoded in self.vib_ring:
+            if window_lo is None:
+                # không biết lúc nào còn đứng yên -> cả pre-roll là vùng không chắc
+                if v_ms < t_ms - pre_ms:
+                    continue
+                phase = "start_window"
+            else:
+                if v_ms < window_lo - pre_ms:
+                    continue
+                phase = "pre" if v_ms <= window_lo else "start_window"
+            self.session["vibration"].append(_vib_sample(v_iso, v_ms, ts_utc, decoded, phase))
         self.state = RUNNING
+
+    def _begin_close(self, now_dt, t_ms, mono_now):
+        s = self.session
+        self.state = CLOSING
+        self.stop_dt = now_dt
+        post = max(self.cfg.post_roll, T_DEBOUNCE)
+        self.post_deadline = mono_now + post
+        self.settle_deadline = mono_now + max(post, self.floor_settle)
+        if self.last_running_ms is not None:
+            # mốc dừng thật nằm trong (mẫu "đang chạy" cuối, mốc phát hiện dừng]
+            s["stop_uncertainty_s"] = round((t_ms - self.last_running_ms) / 1000.0, 3)
+            for v in s["vibration"]:
+                if v["phase"] == "run" and v["t_ms"] > self.last_running_ms:
+                    v["phase"] = "stop_window"
+
+    def _resume(self):
+        s = self.session
+        for v in s["vibration"]:
+            if v["phase"] in ("stop_window", "post"):
+                v["phase"] = "run"
+        s["stop_uncertainty_s"] = None
+        self.state = RUNNING
+        self.stop_dt = None
+        self.post_deadline = None
+        self.settle_deadline = None
 
     def _track(self, ctrl):
         s = self.session
@@ -478,6 +584,19 @@ class SessionManager:
         if ctrl["voltage_raw"] is not None:
             if s["voltage_max"] is None or ctrl["voltage_raw"] > s["voltage_max"]:
                 s["voltage_max"] = ctrl["voltage_raw"]
+        if s["direction"] is None and ctrl["dir"]:
+            s["direction"] = ctrl["dir"]
+        for flag_name in SESSION_FLAG_NAMES:
+            if ctrl[flag_name]:
+                s["flags"][flag_name] = True
+        s["traffic_flags"] |= _ctrl_traffic_flags(ctrl)
+        self._track_position(ctrl)
+
+    def _track_position(self, ctrl):
+        """Tầng, chiều cao, bộ đếm chuyến, lỗi: cập nhật cả trong lúc chờ tầng ổn định."""
+        s = self.session
+        if s is None:
+            return
         if ctrl["floor"] is not None:
             s["floor_to"] = ctrl["floor"]
             s["floor_to_label"] = ctrl["floor_label"]
@@ -486,12 +605,15 @@ class SessionManager:
         if ctrl["run_number"] is not None:
             # 8448 thường tăng trễ 1 chu kỳ sau khi bit2=1 -> cập nhật liên tục trong phiên
             s["run_number"] = ctrl["run_number"]
-        if s["direction"] is None and ctrl["dir"]:
-            s["direction"] = ctrl["dir"]
-        for flag_name in ("maintenance", "fault", "parking", "fire", "independent", "overload"):
-            if ctrl[flag_name]:
-                s["flags"][flag_name] = True
-        s["traffic_flags"] |= _ctrl_traffic_flags(ctrl)
+        fault = s["fault"]
+        if ctrl["fault_total"] is not None:
+            if fault["total_start"] is None:
+                fault["total_start"] = ctrl["fault_total"]
+            fault["total_end"] = ctrl["fault_total"]
+        if ctrl["fault_current"] is not None:
+            fault["current_end"] = ctrl["fault_current"]
+        if ctrl["latest_fault_code"] is not None:
+            fault["latest_code_end"] = ctrl["latest_fault_code"]
 
     def _finalize(self, end_dt, forced=False):
         s = self.session
@@ -501,7 +623,7 @@ class SessionManager:
         if forced:
             s["traffic_flags"] |= TrafficFlag.REGISTER_GAP
         duration = (end_dt - self.start_dt).total_seconds() if self.start_dt else 0.0
-        s["end_ms"] = int(end_dt.timestamp() * 1000)
+        s["end_ms"] = _ms(end_dt)
         s["end_local"] = end_dt.isoformat(timespec="milliseconds")
         s["duration_s"] = round(duration, 3)
 
@@ -537,7 +659,9 @@ class SessionManager:
         self.session = None
         self.start_dt = None
         self.stop_dt = None
-        self.close_deadline = None
+        self.post_deadline = None
+        self.settle_deadline = None
+        self.last_running_ms = None
 
     def _write(self, s):
         direction = s["direction"] or "na"
@@ -604,6 +728,12 @@ def main() -> int:
                     help=f"Đệm trước phiên, giây (mặc định {PRE_ROLL_S})")
     ap.add_argument("--post-roll", type=float, default=POST_ROLL_S,
                     help=f"Đệm sau phiên, giây (mặc định {POST_ROLL_S})")
+    ap.add_argument("--floor-settle", type=float, default=FLOOR_SETTLE_S,
+                    help="Sau khi dừng, đọc tiếp tầng/chiều cao bao lâu để chốt tầng đến, giây "
+                         f"(mặc định {FLOOR_SETTLE_S}; chuyến mới bắt đầu thì chốt sớm)")
+    ap.add_argument("--start-window-max", type=float, default=START_WINDOW_MAX_S,
+                    help="Giới hạn vùng start_window giữ thêm trước mốc phát hiện chạy, giây "
+                         f"(mặc định {START_WINDOW_MAX_S})")
     args = ap.parse_args()
 
     mgr = SessionManager(args)

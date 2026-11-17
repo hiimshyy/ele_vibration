@@ -1,6 +1,6 @@
 # Plan: Thu thập dữ liệu cảm biến rung theo từng phiên hoạt động của thang máy
 
-> Trạng thái: **đã đồng bộ quy ước thanh ghi với `face_recog_app` (`src/elevator_registers.h`, `db/traffic.db`).**
+> Trạng thái: **đã hiện thực, đồng bộ quy ước thanh ghi với `face_recog_app` (`src/elevator_registers.h`, `db/traffic.db`); cập nhật 2026-11-17 theo nhịp dữ liệu đo live (§5.1).**
 > Liên quan: `es_vs_01_ws.py` (nhận rung qua Socket.IO), `Address_Elevator.md` (bảng địa chỉ biến tần), `es-vs-01-assessment.md` (giới hạn của cảm biến rung).
 
 ---
@@ -12,9 +12,9 @@ Ghi lại dữ liệu cảm biến rung ES-VS-01 (VS01) **cắt theo từng phi�
 Mỗi phiên lưu:
 - Siêu dữ liệu: id phiên, thời điểm bắt đầu/kết thúc, thời lượng, hướng, tốc độ đỉnh, tầng đi–đến, số thứ tự chuyến.
 - Chuỗi mẫu rung: nhiệt độ, vận tốc X/Y/Z, độ dời X/Y/Z, gia tốc X/Y/Z.
-- Chuỗi trạng thái thang: cờ `8480-1`, tốc độ `8473-1`.
+- Chuỗi trạng thái thang: cờ `8480`, tốc độ `8473`, tầng, chiều cao, dòng điện, điện áp, cửa.
 
-Giá trị: `es-vs-01-assessment.md` kết luận cảm biến rung **không tự** phân đoạn chuyến (chu kỳ nội bộ 1118 ms). Controller cung cấp mốc bắt đầu/kết thúc chính xác, nên hợp hai nguồn cho ta trip segmentation thật.
+Giá trị: `es-vs-01-assessment.md` kết luận cảm biến rung **không tự** phân đoạn chuyến (chu kỳ nội bộ 1118 ms). Controller cho biết lúc nào cabin chạy hay đứng, nên hợp hai nguồn cho ta trip segmentation. Độ chính xác của mốc bắt đầu/kết thúc bị giới hạn bởi nhịp gửi của iot_core (khoảng 1 s khi chạy, tối đa ~5 s). Mỗi phiên ghi kèm độ bất định này (§5.1).
 
 ---
 
@@ -25,7 +25,7 @@ Một kết nối Socket.IO, subscribe hai thiết bị, cùng nghe sự kiện 
 ### 2.1 Luồng rung — VS01 (gắn trên car 1)
 - `CONN_SUBSCRIBE {sn:"VS01", level:"2026010900100098"}` → `CONN_DATA`.
 - Key `<reg>-3` (ADDR 3): `0-3` nhiệt độ, `1-3..3-3` vận tốc, `4-3..6-3` độ dời, `10-3..12-3` gia tốc. Thô ÷10 (trừ `9-3` firmware).
-- Nhịp ~1 giá trị mới mỗi **1118 ms**. Gói kèm `TS` — **giờ UTC** (lệch +7 so với local Pi). Xem §5.
+- Cảm biến có ~1 giá trị mới mỗi **1118 ms**, nhưng iot_core chỉ đẩy delta khi giá trị đổi: đo live 2026-11-17 được gói VS01 trung vị **2.1 s/lần**. Gói kèm `TS` — **giờ UTC** (lệch +7 so với local Pi). Xem §5.
 
 ### 2.2 Luồng trạng thái thang — "SmartCabin" sn `2026010900100098` (ĐÃ xác nhận bằng gói thật 2026-11-10)
 - `CONN_SUBSCRIBE {sn:"2026010900100098", level:"2026010900100098"}` → `CONN_DATA`, Name="SmartCabin".
@@ -44,39 +44,57 @@ Một kết nối Socket.IO, subscribe hai thiết bị, cùng nghe sự kiện 
 | `0x2118` Đầu ra cửa (8472) | `8472-<car>` | bit5=mở, bit6=đóng | trạng thái đóng/mở cửa |
 | `0x2013` Gọi tầng cabin (8211) | `8211-<car>` | bitmask tầng 0-based | mask gọi tầng trong cabin |
 | `0x2121`/`0x2122` Dòng/Áp (8481/8482) | `8481-<car>`,`8482-<car>` | `8481` signed 16-bit bù hai; `8482` uint16 | dòng điện & điện áp motor |
-| `0x3000`/`0x3002` Lỗi biến tần (12288/12290) | `12288-<car>`,`12290-<car>` | 8 bit thấp=tổng lỗi, 8 bit cao=lỗi hiện tại | đếm & mã lỗi biến tần |
+| `0x3000`/`0x3002` Lỗi biến tần (12288/12290) | `12288-<car>`,`12290-<car>` | giả định 8 bit thấp=tổng lỗi, 8 bit cao=lỗi hiện tại (**chưa kiểm chứng**) | đếm & mã lỗi biến tần. **iot_core hiện không publish** (xem ghi chú dưới) |
 
 Mask bit `0x2120`: `RUNNING = v&0x0004`, `UP = v&0x0001`, `DOWN = v&0x0002`, `MAINTENANCE = v&0x0008`, `FAULT = v&0x0020`, `PARKING = v&0x0040`, `FIRE = v&0x0080`, `INDEPENDENT = v&0x0800`.
 Cờ `traffic_flags` tổng hợp bitmask khớp `TrafficFlag` trong `face_recog_app/src/elevator_registers.h`: `REGISTER_GAP (1<<5)`, `SHUTDOWN (1<<8)`, `MAINTENANCE (1<<9)`, `FAULT (1<<10)`, `FIRE (1<<11)`, `INDEPENDENT (1<<12)`, `PARKING (1<<13)`, `OVERLOAD (1<<14)`.
 
-> Kiểm chứng lúc đứng yên: `8480-1`=1280 (bit2=0), `8473-1`=0, `8465-1`=3 (tầng 3), `8464-1`=817 (8.17 m), `8448/8449-1` ≈ 507.793 chuyến. Tên sự kiện vẫn `CONN_DATA`; `Mode` chỉ là nhãn thông tin.
+> Kiểm chứng lúc đứng yên (2026-11-10): `8480-1`=1280 (bit2=0), `8473-1`=0, `8465-1`=3 (raw; theo quy ước 0-based là tầng `2`), `8464-1`=817 (8.17 m), `8448/8449-1` ≈ 507.793 chuyến. Tên sự kiện vẫn `CONN_DATA`; `Mode` chỉ là nhãn thông tin.
+
+> **Khối lỗi `0x3000+` không có trên socket** (kiểm gói full lúc subscribe, 2026-11-17): gói SmartCabin có 73 thanh ghi mỗi cabin, cao nhất là `8500`. Không có key nào từ `12288` trở lên, và 10 phút ghi live cũng không thấy. Logger vẫn giải mã và lưu khối `fault` trong JSON (giá trị `null`), nên sẽ tự có dữ liệu nếu iot_core bổ sung các thanh ghi này. Khi đó cần kiểm lại thứ tự byte của `12288`, vì `Address_Elevator.md` chỉ ghi "8 bit đầu tiên".
 
 ---
 
 ## 3. Máy trạng thái phát hiện phiên (event-driven, không poll)
 
-Mỗi khi `8480-1`/`8473-1` đổi, gói delta tự đến; cập nhật state rồi chạy:
+Mỗi khi thanh ghi của `<car>` đổi, gói delta tự đến; cập nhật state rồi chạy:
 
 ```
+(mọi trạng thái) mỗi mẫu controller "đứng yên" -> nhớ last_stopped (t_ms + tầng + chiều cao)
+
 IDLE:
     khi RUNNING(8480-<car> bit2)==1 (và speed > NGUONG_CHAY nếu NGUONG_CHAY > 0):
-        mở phiên; ghi start_ms/start_local, hướng (bit0/bit1), floor_from (8465-1),
-                  height_from_cm (8464), run_number_start (8448/8449)
+        mở phiên; ghi start_ms/start_local, hướng (bit0/bit1), run_number_start (8448/8449)
+        floor_from / height_from_cm lấy từ last_stopped (mẫu chạy đầu tiên có thể đã qua 1-2 tầng)
+        start_uncertainty_s = start_ms - last_stopped.t_ms
+        nạp mẫu rung từ ring: "pre" (trước last_stopped) / "start_window" (sau last_stopped)
         -> RUNNING
 
 RUNNING:
-    gắn mọi mẫu rung + mẫu trạng thái thuộc đúng <car> vào phiên hiện tại
-    cập nhật speed_max_mm_s, current_max_abs, voltage_max, floor_to, height_to_cm, run_number, traffic_flags
+    gắn mọi mẫu rung ("run") + mẫu trạng thái thuộc đúng <car> vào phiên hiện tại
+    cập nhật speed_max_mm_s, current_max_abs, voltage_max, floor_to, height_to_cm, run_number, traffic_flags, fault
     khi RUNNING(bit2)==0 (và speed <= SPEED_ZERO nếu NGUONG_CHAY > 0):
-        -> CLOSING (đặt hẹn giờ post-roll / T_DEBOUNCE)
+        stop_uncertainty_s = mốc phát hiện dừng - mẫu "đang chạy" cuối
+        đổi nhãn mẫu rung "run" sau mẫu "đang chạy" cuối thành "stop_window"
+        -> CLOSING (hẹn giờ max(POST_ROLL_S, T_DEBOUNCE))
 
 CLOSING:
-    tiếp tục nhận mẫu rung hậu kiểm ("post") tới close_deadline
-    nếu RUNNING(bit2)==1 trở lại -> hủy đóng, quay lại RUNNING
-    hết hạn close_deadline:
-        nếu duration < MIN_DURATION -> loại (phiên rác); ngược lại chốt run_counter_delta, ghi JSON + index.csv
-        -> IDLE
+    tiếp tục nhận mẫu rung "post"
+    nếu RUNNING(bit2)==1 trở lại -> gộp vào chuyến (nhãn stop_window/post -> run), quay lại RUNNING
+    hết post-roll -> SETTLING
+
+SETTLING (tới mốc dừng + FLOOR_SETTLE_S):
+    không nhận mẫu rung; chỉ cập nhật floor_to / height_to_cm / run_number / fault
+    (8465 có lúc đổi sau khi đã dừng)
+    nếu RUNNING(bit2)==1 -> chốt phiên này ngay, rồi mở phiên mới như ở IDLE
+    hết hạn -> chốt phiên
+
+chốt phiên:
+    nếu duration < MIN_DURATION -> loại (phiên rác); ngược lại chốt run_counter_delta, ghi JSON + index.csv
+    -> IDLE
 ```
+
+`end_ms`/`duration_s` luôn tính tới **mốc phát hiện dừng**, không tính phần post-roll hay SETTLING.
 
 Chống nhiễu & đồng bộ với `CabinTimeline` (`face_recog_app`):
 - Mặc định `NGUONG_CHAY = 0.0` (bám `bit2` của `8480`) vì thực tế gói `CONN_DATA` đầu tiên khi cabin khởi hành thường có `bit2=1` nhưng `8473` mới đạt `0–20 mm/s`; đặt `--nguong-chay > 0` nếu muốn lọc thêm theo tốc độ.
@@ -98,10 +116,20 @@ Một tiến trình, một kết nối Socket.IO, subscribe 2 sn. Router theo sn
 
 - Tái dùng tầng WebSocket/Engine.IO/Socket.IO trong `es_vs_01_ws.py`; tách phần nhận/giải mã thành module dùng chung, hỗ trợ subscribe nhiều sn, giữ state theo sn.
 - Máy trạng thái §3 chạy trên state của thang (car 1); mỗi mẫu rung tới được gắn vào phiên đang mở (nếu có).
-- Tự kết nối lại khi rớt. Socket rớt giữa phiên → đánh dấu phiên `incomplete`.
+- Tự kết nối lại khi rớt. Socket rớt khi đang RUNNING → phiên `incomplete`. Rớt lúc CLOSING/SETTLING thì đã thấy dừng, nên phiên vẫn trọn vẹn.
 
-### 4.1 Pre-roll / post-roll (BẬT, mặc định 2 s mỗi bên)
-Giữ vòng đệm các mẫu rung **2 s trước** khi mở phiên và tiếp tục ghi **2 s sau** khi đóng phiên, để bắt transient nhả phanh/hãm phanh và bù độ trễ cảm biến. Chỉnh/tắt bằng tham số `PRE_ROLL_S`, `POST_ROLL_S`.
+### 4.1 Pre-roll / post-roll và nhãn pha của mẫu rung
+Vòng đệm giữ mẫu rung của `PRE_ROLL_S + START_WINDOW_MAX_S` giây gần nhất. Mỗi mẫu rung trong phiên có `phase`:
+
+| `phase` | Khoảng thời gian | Ý nghĩa |
+|---|---|---|
+| `pre` | tới `PRE_ROLL_S` trước mẫu đứng yên cuối, cho tới mẫu đó | chắc chắn đứng yên |
+| `start_window` | (mẫu đứng yên cuối, mốc phát hiện chạy], tối đa `START_WINDOW_MAX_S` | không chắc: có thể đã bắt đầu chạy |
+| `run` | [mốc phát hiện chạy, mẫu "đang chạy" cuối] | chắc chắn đang chạy |
+| `stop_window` | (mẫu "đang chạy" cuối, mốc phát hiện dừng) | không chắc: có thể đã dừng |
+| `post` | `POST_ROLL_S` sau mốc phát hiện dừng | chắc chắn đứng yên |
+
+Đặc trưng tính "trong lúc chạy" chỉ nên dùng mẫu `run`. Transient nhả phanh/hãm phanh nằm trong `start_window`/`stop_window`. Mặc định `PRE_ROLL_S = POST_ROLL_S = 2 s`, `START_WINDOW_MAX_S = 5 s`.
 
 ---
 
@@ -109,7 +137,25 @@ Giữ vòng đệm các mẫu rung **2 s trước** khi mở phiên và tiếp t
 
 - Cùng chạy trên một Orange Pi → dùng **đồng hồ local** (thời điểm nhận gói) làm trục chung ghép hai luồng.
 - Vẫn lưu `TS` gốc (UTC) của gói rung để truy vết. **Lệch múi giờ**: `TS` là UTC, local UTC+7 — so trực tiếp sẽ lệch 7 giờ.
-- Trần độ phân giải: chuyến 3–10 s mà rung ~1 mẫu/1.1 s ⇒ chỉ **~3–9 mẫu rung/phiên** (đúng `es-vs-01-assessment.md`). Giới hạn vật lý của cảm biến, pre/post-roll chỉ thêm ~1–2 mẫu mỗi đầu.
+- Trần độ phân giải: chuyến thực tế dài **11–28 s** (live 2026-11-17). Gói VS01 đến ~2.1 s/lần nên mỗi chuyến có khoảng **6–14 mẫu rung**. Mỗi mẫu là giá trị trung bình nội bộ ~1.1 s của cảm biến (`es-vs-01-assessment.md`).
+
+### 5.1 Nhịp dữ liệu controller và độ bất định của mốc phiên
+
+iot_core đã gửi ở mức tối đa, nên đây là giới hạn của nguồn dữ liệu, không chỉnh được ở logger.
+
+| Đo | Fixture 2026-11-03 | Live 2026-11-17 (10 phút, 19 chuyến) |
+|---|---|---|
+| Khoảng giữa hai gói SmartCabin (trung vị) | 3.1 s | **0.9 s** |
+| Khoảng giữa hai mẫu của một cabin khi đang chạy | trung vị 4.9–6.2 s, tối đa 11.6 s | **trung vị 1.0 s, tối đa 4.7 s** |
+| Khi đứng yên | chỉ gửi khi có thay đổi, có lúc im lặng hàng phút | như trên |
+
+Fixture 2026-11-03 thưa hơn live khoảng 5 lần. Các tham số mặc định chọn theo số đo live.
+
+Hệ quả và cách logger xử lý:
+- **Mốc phiên là mốc phát hiện.** Mốc chạy thật nằm trong `(start_ms − start_uncertainty_s, start_ms]`, mốc dừng thật nằm trong `(end_ms − stop_uncertainty_s, end_ms]`. Live: `stop_uncertainty_s` 0.7–3.3 s. `start_uncertainty_s` thường 0.8–5.8 s, nhưng có thể rất lớn (44 s, 248 s) nếu cabin đứng yên lâu không gửi gói. Khi đó đây chỉ là cận trên.
+- **Thời lượng chuyến thật** nằm trong `[duration_s − stop_uncertainty_s, duration_s + start_uncertainty_s]`.
+- **`speed_max_mm_s`, `current_max_abs`, `voltage_max` là giá trị lớn nhất trên các mẫu đã lấy** (`n_ctrl_run` mẫu đang chạy, live 5–17 mẫu/chuyến), không phải đỉnh thật. Đỉnh thật ≥ giá trị ghi được.
+- **Tầng:** mẫu "đang chạy" đầu tiên có thể đến khi cabin đã qua 1–2 tầng, nên `floor_from` lấy từ mẫu đứng yên gần nhất. `8465` có lúc chỉ cập nhật sau khi đã dừng (fixture: 4.6 s), nên phiên chờ thêm `FLOOR_SETTLE_S` trước khi chốt `floor_to`. Kiểm bằng replay: `floor_to` của chuyến trước luôn bằng `floor_from` của chuyến sau (fixture: 21/21 cặp chuyến liên tiếp, live: 16/16). Bản trước đó cho 3 chuyến sai tầng trên fixture.
 
 ---
 
@@ -133,16 +179,20 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
   "start_local": "2026-11-09T14:25:03.512",
   "end_local":   "2026-11-09T14:25:09.740",
   "duration_s": 6.23,
-  "speed_max_mm_s": 1021,
+  "start_uncertainty_s": 0.9,      // mốc chạy thật trong (start_ms - 0.9 s, start_ms]
+  "stop_uncertainty_s": 1.2,       // mốc dừng thật trong (end_ms - 1.2 s, end_ms]
+  "n_ctrl_run": 6,                 // số mẫu controller "đang chạy" — các *_max tính trên chừng này mẫu
+  "speed_max_mm_s": 1021,          // max trên mẫu đã lấy, không phải đỉnh thật
   "current_max_abs": 137,
   "voltage_max": 200,
-  "floor_from": 0, "floor_from_label": "B",
-  "floor_to": 4, "floor_to_label": "4",
+  "floor_from": 0, "floor_from_label": "B",   // từ mẫu đứng yên gần nhất trước chuyến
+  "floor_to": 4, "floor_to_label": "4",       // sau khi chờ FLOOR_SETTLE_S
   "height_from_cm": 314, "height_to_cm": 1818,
   "run_number_start": 507792, "run_number": 507793, "run_counter_delta": 1,
-  "pre_roll_s": 2.0, "post_roll_s": 2.0,
+  "pre_roll_s": 2.0, "post_roll_s": 2.0, "floor_settle_s": 5.0,
   "flags": {"maintenance": false, "fault": false, "parking": false, "fire": false, "independent": false, "overload": false},
   "traffic_flags": 0,
+  "fault": {"total_start": null, "total_end": null, "current_end": null, "latest_code_end": null},  // 0x3000+ chưa có trên socket
   "incomplete": false,
   "vibration": [
     {"t":"2026-11-09T14:25:01.600","t_ms":1794209101600,"ts_utc":"2026-11-09T07:25:01.580Z","phase":"pre","temp":40.8,"vx":0.0,"vy":0.0,"vz":0.0,"px":0.0,"py":0.0,"pz":0.0,"ax":0.0,"ay":0.0,"az":0.0},
@@ -154,16 +204,17 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
   ]
 }
 ```
-`phase` phân biệt mẫu rung thuộc vùng pre-roll / run / post-roll. Tên file gồm thời điểm bắt đầu + hướng.
+`phase` của mẫu rung là một trong `pre` / `start_window` / `run` / `stop_window` / `post` (§4.1). Tên file gồm thời điểm bắt đầu + hướng. `index.csv` giữ nguyên các cột như trên; các trường mới chỉ có trong JSON.
 
 ---
 
 ## 7. Trường hợp biên
 
-- Khởi động khi car 1 **đang chạy** (`bit2=1` lúc start): đánh dấu `incomplete=true` (thiếu mốc bắt đầu thật + pre-roll).
-- Phiên rác: lọc bằng `NGUONG_CHAY` và `MIN_DURATION` (1.5 s).
+- Khởi động khi car 1 **đang chạy** (`bit2=1` lúc start): đánh dấu `incomplete=true` (thiếu mốc bắt đầu thật + pre-roll). `start_uncertainty_s = null`, mẫu rung trong pre-roll đều gắn `start_window`.
+- Phiên rác: lọc bằng `MIN_DURATION` (1.5 s). Chỉ khi đặt `--nguong-chay > 0` mới lọc thêm theo tốc độ.
+- Chuyến mới bắt đầu khi phiên trước còn SETTLING: phiên trước chốt ngay với `floor_to` đã có.
 - Chế độ **bảo trì/lỗi** (`8480-1` bit3/bit5): gắn nhãn vào `flags` của phiên, vẫn ghi.
-- Socket rớt giữa phiên: vẫn đóng phiên, `incomplete=true`, đánh dấu khoảng trống.
+- Socket rớt khi đang RUNNING: vẫn đóng phiên, `incomplete=true`, cờ `REGISTER_GAP`. Rớt lúc CLOSING/SETTLING: phiên vẫn trọn vẹn (đã thấy dừng), chỉ bỏ phần chờ tầng còn lại.
 - Đổi hướng giữa chuyến (hiếm): ghi nhận trong `controller`, không tách phiên.
 
 ---
@@ -177,6 +228,8 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
 | Cabin theo dõi | **car 1** (VS01 gắn ở đó); dùng key `8480-1`, `8473-1`, `8465-1`, `8448-1`, `8449-1` |
 | Lấy thêm tầng + đếm chuyến | **Có** |
 | Pre-roll / post-roll | **Bật**, mặc định `PRE_ROLL_S=2.0`, `POST_ROLL_S=2.0` |
+| `START_WINDOW_MAX_S` | 5.0 s (`--start-window-max`), theo khoảng tối đa giữa hai mẫu controller khi chạy đo live (4.7 s) |
+| `FLOOR_SETTLE_S` | 5.0 s (`--floor-settle`), cùng cơ sở như trên; chuyến mới bắt đầu thì chốt sớm |
 | Định dạng lưu | **A** — JSON mỗi phiên + `index.csv` |
 | `NGUONG_CHAY` | `0.0` mm/s (`<=0`: bám `bit2` khớp `CabinTimeline`; có thể chỉnh `--nguong-chay`) |
 | `FLOOR_MIN` / `FLOOR_MAX` | `0` (`B`) .. `9` (tầng 9), chỉnh qua `--floor-min` / `--floor-max` |
@@ -196,7 +249,6 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
 5. Session Manager: mở/đóng phiên, gom mẫu rung + trạng thái, ghi JSON + cập nhật `index.csv` (§6).
 6. Xử lý biên (§7) + log + tự kết nối lại.
 7. Kiểm thử: mock `CONN_DATA` cho cả hai sn (bật/tắt bit2 của `8480-1`, đổi `8473-1`) kiểm tra cắt phiên, lọc rác, pre/post-roll đúng; rồi chạy thực tế vài chuyến car 1, đối chiếu số phiên với bộ đếm `8448/8449-1`.
-```
 
 ---
 
@@ -209,7 +261,9 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
 | `socketio_client.py` | Tầng truyền dùng chung: WebSocket (RFC 6455) + Engine.IO v4 + Socket.IO v5, lớp `SocketIOClient` subscribe nhiều thiết bị, gộp delta theo sn, lưu `last_packet`, tự kết nối lại. Chỉ stdlib. |
 | `es_vs_01_ws.py` | Nhận rung VS01 qua Socket.IO (dùng lại `SocketIOClient`). |
 | `elevator_session_logger.py` | Chương trình chính: cắt rung theo phiên chạy thang theo plan này. |
-| `test_elevator_session_logger.py` | Unit test & replay fixture (`conn_data_20261103.jsonl`). |
+| `test_elevator_session_logger.py` | Unit test & replay hai bản ghi trong `fixtures/`. Chạy: `uv run python -m unittest test_elevator_session_logger`. |
+| `fixtures/conn_data_20261103.jsonl` | Bản ghi SmartCabin 2026-11-03 (~10 phút, 2 cabin, không có VS01), copy từ `face_recog_app/tests/fixtures/`. |
+| `fixtures/live_20261117_cabin_vs01.jsonl` | Bản ghi live 2026-11-17 (~10 phút, SmartCabin + VS01), mỗi dòng `{t, wall, sn, data}`. |
 | `es_vs_01.py` | (sẵn có) đọc cảm biến trực tiếp qua Modbus RTU. |
 
 Project quản lý bằng **uv** (`pyproject.toml`), **không có dependency ngoài** (toàn bộ dùng thư viện chuẩn). Thiết lập một lần:
@@ -233,9 +287,11 @@ uv run elevator-logger --url https://orangepi.local --insecure
 uv run python elevator_session_logger.py
 ```
 
-Tham số chính của `elevator-logger`: `--nguong-chay` (mm/s, mặc định `0.0`), `--min-duration` (s), `--pre-roll`/`--post-roll` (s), `--car`, `--floor-min`/`--floor-max`, `--outdir`, `--url`/`--insecure`.
+Tham số chính của `elevator-logger`: `--nguong-chay` (mm/s, mặc định `0.0`), `--min-duration` (s), `--pre-roll`/`--post-roll` (s), `--start-window-max` (s), `--floor-settle` (s), `--car`, `--floor-min`/`--floor-max`, `--outdir`, `--url`/`--insecure`.
 
-### Điểm đã xác nhận từ dữ liệu thật (`conn_data_20261103.jsonl`)
+### Điểm đã xác nhận từ dữ liệu thật (`conn_data_20261103.jsonl`, live 2026-11-17)
 1. **Scale tốc độ `8473`**: đơn vị `mm/s` không chia (chạy bình thường ~1000–1506 mm/s; lúc mới khởi hành bit2=1 có thể mới ở `0–20 mm/s`, nên mặc định `NGUONG_CHAY=0.0` để bám `bit2` giống `CabinTimeline`).
 2. **Tầng `8465`**: là chỉ số **1-based** (`1 = B`), đã quy đổi `floor = raw - 1` (`0..9`) khớp `face_recog_app`.
-3. **`run_number` (`8448/8449`)**: thường tăng trễ 1 chu kỳ sau `bit2=1`, nên lưu `run_number_start` lúc mở phiên và cập nhật `run_number` tới khi đóng phiên, kèm `run_counter_delta`.
+3. **`run_number` (`8448/8449`)**: thường tăng trễ 1 chu kỳ sau `bit2=1`, nên lưu `run_number_start` lúc mở phiên và cập nhật `run_number` tới khi đóng phiên, kèm `run_counter_delta`. Replay cả hai bản ghi: mọi phiên sau phiên đầu có `run_counter_delta = 1`.
+4. **Nhịp controller** đã ở mức tối đa của iot_core: xem §5.1. Mốc phiên, thời lượng và các trường `*_max` phải đọc kèm `start_uncertainty_s`, `stop_uncertainty_s`, `n_ctrl_run`.
+5. **Khối lỗi `0x3000+`** không có trên socket (§2.2). Khối `fault` trong JSON hiện luôn `null`.

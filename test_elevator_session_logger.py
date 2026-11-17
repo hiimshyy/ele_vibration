@@ -13,10 +13,16 @@ import elevator_session_logger as esl
 from socketio_client import SocketIOClient
 
 
-FIXTURE_PATH = "/home/orangepi/face_recog_app/tests/fixtures/conn_data_20261103.jsonl"
+# Bản ghi CONN_DATA thật của SmartCabin (2026-11-03, ~10 phút, cả 2 cabin, không có VS01).
+# Gốc: face_recog_app/tests/fixtures/conn_data_20261103.jsonl
+FIXTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+FIXTURE_PATH = os.path.join(FIXTURE_DIR, "conn_data_20261103.jsonl")
+# Bản ghi live 2026-11-17 (~10 phút, SmartCabin + VS01), mỗi dòng {t, wall, sn, data=gói delta}.
+LIVE_FIXTURE_PATH = os.path.join(FIXTURE_DIR, "live_20261117_cabin_vs01.jsonl")
 
 
-def make_cfg(outdir, car=1, nguong_chay=0.0, min_duration=1.5, pre_roll=2.0, post_roll=2.0):
+def make_cfg(outdir, car=1, nguong_chay=0.0, min_duration=1.5, pre_roll=2.0, post_roll=2.0,
+             floor_settle=esl.FLOOR_SETTLE_S, start_window_max=esl.START_WINDOW_MAX_S):
     return SimpleNamespace(
         outdir=outdir,
         car=car,
@@ -26,7 +32,25 @@ def make_cfg(outdir, car=1, nguong_chay=0.0, min_duration=1.5, pre_roll=2.0, pos
         min_duration=min_duration,
         pre_roll=pre_roll,
         post_roll=post_roll,
+        floor_settle=floor_settle,
+        start_window_max=start_window_max,
     )
+
+
+def at_factory(t0):
+    def at(sec):
+        return datetime.fromtimestamp(t0.timestamp() + sec)
+    return at
+
+
+def read_sessions(outdir):
+    sessions = []
+    for fn in sorted(os.listdir(outdir)):
+        if fn.endswith(".json"):
+            with open(os.path.join(outdir, fn)) as jf:
+                sessions.append(json.load(jf))
+    sessions.sort(key=lambda s: s["start_ms"])
+    return sessions
 
 
 class TestDecodeAndFilters(unittest.TestCase):
@@ -122,10 +146,11 @@ class TestSessionManager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
             mgr.on_connect()
-            t0 = datetime(2026, 11, 17, 10, 0, 0)
+            at = at_factory(datetime(2026, 11, 17, 10, 0, 0))
 
-            def at(sec):
-                return datetime.fromtimestamp(t0.timestamp() + sec)
+            def vib(sec, v):
+                mgr.on_vibration({"1-3": v, "10-3": v, "0-3": 350, "TS": "2026-11-17T03:00:00.000Z"},
+                                 now=at(sec), mono=sec)
 
             # Stopped initially
             merged = {
@@ -136,13 +161,13 @@ class TestSessionManager(unittest.TestCase):
             mgr.on_elevator(merged, now=at(0.0), mono=0.0, packet_data={"ADDR": 1, "8480-1": 1280})
             self.assertTrue(mgr.seen_stopped)
             self.assertEqual(mgr.state, esl.IDLE)
+            vib(0.5, 1)  # trước mẫu đứng yên cuối -> "pre"
+            mgr.on_elevator(merged, now=at(1.0), mono=1.0, packet_data={"ADDR": 1, "8472-1": 32})
+            vib(1.5, 2)  # giữa mẫu đứng yên cuối và mốc phát hiện chạy -> "start_window"
 
-            # Pre-roll vibration sample
-            mgr.on_vibration({"1-3": 1, "10-3": 2, "0-3": 350, "TS": "2026-11-17T03:00:01.000Z"},
-                             now=at(1.0), mono=1.0)
-
-            # Start moving with speed=3 (bit2=1), run_number still 100
-            merged.update({"8480-1": 1285, "8473-1": 3, "8481-1": 65453, "8482-1": 50, "8211-1": 1 << 5})
+            # Start detected late: cabin already at raw floor 3, speed=3 (bit2=1), run_number still 100
+            merged.update({"8480-1": 1285, "8473-1": 3, "8481-1": 65453, "8482-1": 50,
+                           "8211-1": 1 << 5, "8465-1": 3, "8464-1": 700})
             mgr.on_elevator(merged, now=at(2.0), mono=2.0, packet_data={"ADDR": 1, "8480-1": 1285})
             self.assertEqual(mgr.state, esl.RUNNING)
 
@@ -152,23 +177,30 @@ class TestSessionManager(unittest.TestCase):
             self.assertEqual(len(mgr.session["controller"]), 1)
 
             # Mid-run vibration and controller update with late run_number=101 + overload
-            mgr.on_vibration({"1-3": 5, "10-3": 12, "0-3": 351, "TS": "2026-11-17T03:00:04.000Z"},
-                             now=at(4.0), mono=4.0)
+            vib(4.0, 5)
             merged.update({"8473-1": 1500, "8481-1": 137, "8482-1": 200, "8465-1": 6, "8464-1": 1818,
                            "8448-1": 101, "8471-1": 16 | (1 << 2)})
             mgr.on_elevator(merged, now=at(5.0), mono=5.0, packet_data={"ADDR": 1, "8448-1": 101})
+            vib(6.5, 3)  # sau mẫu "đang chạy" cuối, trước mốc phát hiện dừng -> "stop_window"
 
-            # Stop at floor 6 (0-based 5)
+            # Stop detected at raw floor 6
             merged.update({"8480-1": 1281, "8473-1": 0, "8481-1": 0, "8482-1": 0, "8471-1": 16})
             mgr.on_elevator(merged, now=at(8.0), mono=8.0, packet_data={"ADDR": 1, "8480-1": 1281})
             self.assertEqual(mgr.state, esl.CLOSING)
+            vib(9.0, 0)  # post-roll
 
-            # Post-roll vibration
-            mgr.on_vibration({"1-3": 0, "10-3": 1, "0-3": 351, "TS": "2026-11-17T03:00:09.000Z"},
-                             now=at(9.0), mono=9.0)
-
-            # Tick past post-roll
+            # Past post-roll: SETTLING, vibration no longer attached
             mgr.tick(now=at(10.5), mono=10.5)
+            self.assertEqual(mgr.state, esl.SETTLING)
+            vib(11.0, 0)
+
+            # Floor register catches up after the stop (raw 7 -> 0-based 6)
+            merged.update({"8465-1": 7, "8464-1": 2320})
+            mgr.on_elevator(merged, now=at(12.0), mono=12.0, packet_data={"ADDR": 1, "8465-1": 7})
+            self.assertEqual(mgr.state, esl.SETTLING)
+
+            # Past floor-settle (stop + 5 s = 13 s)
+            mgr.tick(now=at(13.5), mono=13.5)
             self.assertEqual(mgr.state, esl.IDLE)
 
             files = sorted(f for f in os.listdir(tmpdir) if f.endswith(".json"))
@@ -181,12 +213,16 @@ class TestSessionManager(unittest.TestCase):
             self.assertEqual(s["start_ms"], int(at(2.0).timestamp() * 1000))
             self.assertEqual(s["end_ms"], int(at(8.0).timestamp() * 1000))
             self.assertEqual(s["duration_s"], 6.0)
+            self.assertEqual(s["start_uncertainty_s"], 1.0)
+            self.assertEqual(s["stop_uncertainty_s"], 3.0)
+            self.assertEqual(s["n_ctrl_run"], 2)
+            # floor_from/height_from from the last stopped sample, not the late start packet
             self.assertEqual(s["floor_from"], 1)
             self.assertEqual(s["floor_from_label"], "1")
-            self.assertEqual(s["floor_to"], 5)
-            self.assertEqual(s["floor_to_label"], "5")
+            self.assertEqual(s["floor_to"], 6)
+            self.assertEqual(s["floor_to_label"], "6")
             self.assertEqual(s["height_from_cm"], 314)
-            self.assertEqual(s["height_to_cm"], 1818)
+            self.assertEqual(s["height_to_cm"], 2320)
             self.assertEqual(s["speed_max_mm_s"], 1500)
             self.assertEqual(s["current_max_abs"], 137)
             self.assertEqual(s["voltage_max"], 200)
@@ -196,10 +232,15 @@ class TestSessionManager(unittest.TestCase):
             self.assertTrue(s["flags"]["overload"])
             self.assertEqual(s["traffic_flags"], esl.TrafficFlag.OVERLOAD)
             self.assertFalse(s["incomplete"])
-            self.assertEqual([v["phase"] for v in s["vibration"]], ["pre", "run", "post"])
+            self.assertEqual([v["phase"] for v in s["vibration"]],
+                             ["pre", "start_window", "run", "stop_window", "post"])
             self.assertTrue(all("t_ms" in v for v in s["vibration"]))
-            self.assertEqual(len(s["controller"]), 3)
-            self.assertTrue(all("t_ms" in c for c in s["controller"]))
+            # 2.0 open, 5.0 run, 8.0 stop, 12.0 settle (3.0 = car 2, ignored)
+            self.assertEqual([c["t_ms"] for c in s["controller"]],
+                             [int(at(x).timestamp() * 1000) for x in (2.0, 5.0, 8.0, 12.0)])
+            # iot_core không publish khối lỗi 0x3000+ -> null
+            self.assertEqual(s["fault"], {"total_start": None, "total_end": None,
+                                          "current_end": None, "latest_code_end": None})
 
             with open(os.path.join(tmpdir, "index.csv"), newline="") as f:
                 rows = list(csv.DictReader(f))
@@ -226,6 +267,91 @@ class TestSessionManager(unittest.TestCase):
             self.assertTrue(s["incomplete"])
             self.assertTrue(s["traffic_flags"] & esl.TrafficFlag.REGISTER_GAP)
 
+    def _run_one_trip(self, mgr, at, start, stop, floor_from_raw=2, floor_to_raw=5):
+        base = {"8480-1": 1280, "8473-1": 0, "8465-1": floor_from_raw, "8464-1": 314}
+        mgr.on_elevator(dict(base), now=at(start - 1.0), mono=start - 1.0)
+        mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 900},
+                        now=at(start), mono=start)
+        mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 1400, "8465-1": floor_to_raw},
+                        now=at(start + 2.0), mono=start + 2.0)
+        stopped = {**base, "8465-1": floor_to_raw}
+        mgr.on_elevator(stopped, now=at(stop), mono=stop)
+        return stopped
+
+    def test_new_trip_during_settling_finalizes_previous(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            at = at_factory(datetime(2026, 11, 17, 10, 10, 0))
+            stopped = self._run_one_trip(mgr, at, start=1.0, stop=6.0)
+            mgr.tick(now=at(9.0), mono=9.0)
+            self.assertEqual(mgr.state, esl.SETTLING)
+            # chuyến mới lúc 10 s (< stop + FLOOR_SETTLE_S = 11 s): phiên cũ chốt ngay, phiên mới mở
+            self.assertLess(10.0, 6.0 + esl.FLOOR_SETTLE_S)
+            mgr.on_elevator({**stopped, "8480-1": 1286, "8473-1": 500, "8465-1": 4},
+                            now=at(10.0), mono=10.0)
+            self.assertEqual(mgr.state, esl.RUNNING)
+            sessions = read_sessions(tmpdir)
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["end_ms"], int(at(6.0).timestamp() * 1000))
+            self.assertEqual(sessions[0]["floor_to"], 4)
+            # phiên mới: tầng xuất phát lấy từ mẫu đứng yên lúc 6 s (raw 5 -> 4), không phải raw 4
+            self.assertEqual(mgr.session["floor_from"], 4)
+            self.assertEqual(mgr.session["start_uncertainty_s"], 4.0)
+
+    def test_resume_within_post_roll_merges_trip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            at = at_factory(datetime(2026, 11, 17, 10, 20, 0))
+            stopped = self._run_one_trip(mgr, at, start=1.0, stop=6.0)
+            mgr.on_vibration({"1-3": 4, "0-3": 350}, now=at(6.5), mono=6.5)
+            mgr.on_elevator({**stopped, "8480-1": 1285, "8473-1": 300}, now=at(7.0), mono=7.0)
+            self.assertEqual(mgr.state, esl.RUNNING)
+            self.assertIsNone(mgr.session["stop_uncertainty_s"])
+            self.assertEqual([v["phase"] for v in mgr.session["vibration"]], ["run"])
+            mgr.on_elevator(stopped, now=at(9.0), mono=9.0)
+            mgr.tick(now=at(20.0), mono=20.0)
+            sessions = read_sessions(tmpdir)
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["duration_s"], 8.0)
+            self.assertEqual(sessions[0]["stop_uncertainty_s"], 2.0)
+
+    def test_disconnect_during_settling_keeps_trip_complete(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            at = at_factory(datetime(2026, 11, 17, 10, 30, 0))
+            self._run_one_trip(mgr, at, start=1.0, stop=6.0)
+            mgr.tick(now=at(9.0), mono=9.0)
+            self.assertEqual(mgr.state, esl.SETTLING)
+            mgr.on_disconnect(RuntimeError("socket dropped"), now=at(10.0))
+            self.assertEqual(mgr.state, esl.IDLE)
+            sessions = read_sessions(tmpdir)
+            self.assertEqual(len(sessions), 1)
+            self.assertFalse(sessions[0]["incomplete"])
+            self.assertFalse(sessions[0]["traffic_flags"] & esl.TrafficFlag.REGISTER_GAP)
+            self.assertEqual(sessions[0]["end_ms"], int(at(6.0).timestamp() * 1000))
+
+    def test_fault_fields_tracked_when_published(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            at = at_factory(datetime(2026, 11, 17, 10, 40, 0))
+            base = {"8480-1": 1280, "8473-1": 0, "8465-1": 2, "12288-1": 15, "12290-1": 30}
+            mgr.on_elevator(dict(base), now=at(0.0), mono=0.0)
+            mgr.on_elevator({**base, "8480-1": 1285}, now=at(1.0), mono=1.0)
+            mgr.on_elevator({**base, "8480-1": 1285 | (1 << 5), "12288-1": (1 << 8) | 16,
+                             "12290-1": 42}, now=at(3.0), mono=3.0)
+            mgr.on_elevator({**base, "12288-1": (1 << 8) | 16, "12290-1": 42},
+                            now=at(5.0), mono=5.0)
+            mgr.tick(now=at(20.0), mono=20.0)
+            s = read_sessions(tmpdir)[0]
+            self.assertEqual(s["fault"], {"total_start": 15, "total_end": 16,
+                                          "current_end": 1, "latest_code_end": 42})
+            self.assertTrue(s["flags"]["fault"])
+            self.assertTrue(s["traffic_flags"] & esl.TrafficFlag.FAULT)
+
 
 class TestFixtureReplay(unittest.TestCase):
     def _replay_car(self, car):
@@ -250,15 +376,27 @@ class TestFixtureReplay(unittest.TestCase):
                     merged.update(data)
                     mgr.on_elevator(merged, now=datetime.fromtimestamp(wall),
                                     mono=t, packet_data=data)
-            mgr.tick(now=datetime.fromtimestamp(last_wall + 5.0), mono=last_t + 5.0)
+            # đủ dài để phiên cuối qua hết post-roll + floor-settle
+            mgr.tick(now=datetime.fromtimestamp(last_wall + 15.0), mono=last_t + 15.0)
             with open(os.path.join(tmpdir, "index.csv"), newline="") as f:
                 rows = list(csv.DictReader(f))
-            sessions = []
-            for fn in sorted(os.listdir(tmpdir)):
-                if fn.endswith(".json"):
-                    with open(os.path.join(tmpdir, fn)) as jf:
-                        sessions.append(json.load(jf))
-            return rows, sessions
+            return rows, read_sessions(tmpdir)
+
+    def assert_floors_chain(self, sessions):
+        """Cabin không di chuyển giữa hai chuyến: tầng đến chuyến trước = tầng đi chuyến sau."""
+        for prev, cur in zip(sessions, sessions[1:]):
+            self.assertEqual(prev["floor_to"], cur["floor_from"],
+                             f"{prev['session_id']} -> {cur['session_id']}")
+
+    def assert_timing_quality(self, sessions):
+        for s in sessions:
+            if s["incomplete"]:
+                continue
+            self.assertIsNotNone(s["start_uncertainty_s"], s["session_id"])
+            self.assertGreater(s["start_uncertainty_s"], 0)
+            self.assertIsNotNone(s["stop_uncertainty_s"], s["session_id"])
+            self.assertGreater(s["stop_uncertainty_s"], 0)
+            self.assertGreaterEqual(s["n_ctrl_run"], 1)
 
     def test_replay_car2_matches_12_trips(self):
         rows, sessions = self._replay_car(car=2)
@@ -271,6 +409,8 @@ class TestFixtureReplay(unittest.TestCase):
         self.assertEqual(sessions[0]["run_number"], (1 << 16) | 45591)
         self.assertEqual(sessions[-1]["run_number"], (1 << 16) | 45602)
         self.assertTrue(all(s["run_counter_delta"] == 1 for s in sessions[1:]))
+        self.assert_floors_chain(sessions)
+        self.assert_timing_quality(sessions)
 
     def test_replay_car1_matches_all_trips(self):
         rows, sessions = self._replay_car(car=1)
@@ -283,6 +423,56 @@ class TestFixtureReplay(unittest.TestCase):
         self.assertEqual(sessions[1]["run_number"], (7 << 16) | 45005)
         self.assertEqual(sessions[-1]["run_number"], (7 << 16) | 45014)
         self.assertTrue(all(s["run_counter_delta"] == 1 for s in sessions[1:]))
+        self.assert_floors_chain(sessions)
+        self.assert_timing_quality(sessions)
+        # Ba chuyến trước đây sai tầng vì mốc phát hiện trễ / tầng cập nhật sau khi dừng:
+        #   1->1 (thật 1->3), 4->6 (thật 3->6), 5->5 (thật 6->5)
+        self.assertEqual((sessions[2]["floor_from"], sessions[2]["floor_to"]), (1, 3))
+        self.assertEqual((sessions[3]["floor_from"], sessions[3]["floor_to"]), (3, 6))
+        self.assertEqual((sessions[8]["floor_from"], sessions[8]["floor_to"]), (6, 5))
+
+    def test_replay_live_car1_with_vibration(self):
+        self.assertTrue(os.path.exists(LIVE_FIXTURE_PATH), f"Missing fixture: {LIVE_FIXTURE_PATH}")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            state = {}
+            last = None
+            with open(LIVE_FIXTURE_PATH) as f:
+                for line in f:
+                    rec = json.loads(line)
+                    if not rec.get("data"):
+                        continue
+                    last = rec
+                    now = datetime.fromtimestamp(rec["wall"])
+                    mgr.tick(now=now, mono=rec["t"])
+                    merged = state.setdefault(rec["sn"], {})
+                    merged.update(rec["data"])
+                    if rec["sn"] == esl.VIB_SN:
+                        mgr.on_vibration(merged, now=now, mono=rec["t"])
+                    else:
+                        mgr.on_elevator(merged, now=now, mono=rec["t"], packet_data=rec["data"])
+            mgr.tick(now=datetime.fromtimestamp(last["wall"] + 15.0), mono=last["t"] + 15.0)
+            sessions = read_sessions(tmpdir)
+        # 10 lần bit2 bật trong bản ghi; lần cuối (t=580.7 s) còn đang chạy khi bản ghi kết thúc
+        self.assertEqual(len(sessions), 9)
+        self.assertTrue(all(not s["incomplete"] for s in sessions))
+        self.assertEqual(sessions[0]["run_number"], (7 << 16) | 53485)
+        self.assertTrue(all(s["run_counter_delta"] == 1 for s in sessions[1:]))
+        self.assert_floors_chain(sessions)
+        self.assert_timing_quality(sessions)
+        allowed = ["pre", "start_window", "run", "stop_window", "post"]
+        for s in sessions:
+            phases = [v["phase"] for v in s["vibration"]]
+            self.assertIn("run", phases, s["session_id"])
+            # pha luôn theo đúng thứ tự thời gian
+            self.assertEqual(phases, sorted(phases, key=allowed.index), s["session_id"])
+            t = [v["t_ms"] for v in s["vibration"]]
+            self.assertEqual(t, sorted(t))
+            for v in s["vibration"]:
+                if v["phase"] == "run":
+                    self.assertGreaterEqual(v["t_ms"], s["start_ms"])
+                    self.assertLessEqual(v["t_ms"], s["end_ms"])
 
 
 if __name__ == "__main__":
