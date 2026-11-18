@@ -10,7 +10,7 @@
 Ghi lại dữ liệu controller **cắt theo từng phiên chạy của cả hai cabin** (car 1 và car 2), kèm dữ liệu cảm biến rung ES-VS-01 (VS01) cho car 1: mỗi lần cabin bắt đầu chạy đến khi dừng là một "phiên" (session/trip), kèm hướng chạy (lên/xuống) và tốc độ trong suốt phiên. Car 2 không có cảm biến rung, nhưng dòng điện, tốc độ và thời gian chuyến của nó vẫn dùng được cho PdM máy kéo car 2.
 
 **Bối cảnh thiết bị (xác nhận 2026-11-18):**
-- Máy kéo **không hộp số (gearless)**. Theo `es-vs-01-assessment.md` §4.1bis, tần số quan tâm (trục ~0.8 Hz, lỗi bạc đạn ~3–8 Hz) nằm dưới ngưỡng cắt 10 Hz của ES-VS-01. Vì vậy với máy này ES-VS-01 chủ yếu là **kênh nhiệt độ**. Kênh rung chỉ có thể thấy dao động kết cấu tần số cao, không phát hiện sớm được lỗi bạc đạn.
+- Máy kéo **gearless Montanari MGX75**, gần như chắc là bản 180 rpm, treo cáp 2:1 (suy từ tốc độ đo được; cần xác nhận trên nhãn máy). Trục quay 3.0 Hz, tần số lỗi ổ bi ước lượng ~10–30 Hz, sát ngưỡng cắt 10 Hz của ES-VS-01. ES-VS-01 chắc chắn dùng được cho **nhiệt độ**. Kênh rung có thể thấy lỗi ổ bi khi đã nặng và rung điện từ (36/72 Hz), nhưng không phát hiện sớm được (`es-vs-01-assessment.md` §1).
 - VS01 hiện gắn trên **hộp đầu nối điện / vỏ bảo vệ** của máy kéo car 1, và sẽ được chuyển vị trí. Dữ liệu rung và nhiệt độ trước khi chuyển chỉ phản ánh vỏ/hộp đầu nối, không dùng làm baseline. Ghi ngày chuyển và vị trí mới vào bảng §8.1.
 
 Mỗi phiên lưu:
@@ -47,7 +47,7 @@ Một kết nối Socket.IO, subscribe hai thiết bị, cùng nghe sự kiện 
 | `0x2117` CTB input (8471) | `8471-<car>` | bit2=quá tải, bit3=mở hết, bit4=đóng hết | cờ `OVERLOAD`, trạng thái cửa |
 | `0x2118` Đầu ra cửa (8472) | `8472-<car>` | bit5=mở, bit6=đóng | trạng thái đóng/mở cửa |
 | `0x2013` Gọi tầng cabin (8211) | `8211-<car>` | bitmask tầng 0-based | mask gọi tầng trong cabin |
-| `0x2121`/`0x2122` Dòng/Áp (8481/8482) | `8481-<car>`,`8482-<car>` | `8481` signed 16-bit bù hai; `8482` uint16 | dòng điện & điện áp motor |
+| `0x2121`/`0x2122` Dòng/Áp (8481/8482) | `8481-<car>`,`8482-<car>` | `8481` signed 16-bit bù hai, **nhiều khả năng đơn vị 0.1 A** (thô tối đa 252 khi chạy = 25.2 A, khớp In 14.5 A / Imax 28 A của MGX75 180 rpm); `8482` uint16, chưa rõ scale | dòng điện & điện áp motor. File lưu giá trị thô (`current_raw`, `voltage_raw`) |
 | `0x3000`/`0x3002` Lỗi biến tần (12288/12290) | `12288-<car>`,`12290-<car>` | giả định 8 bit thấp=tổng lỗi, 8 bit cao=lỗi hiện tại (**chưa kiểm chứng**) | đếm & mã lỗi biến tần. **iot_core hiện không publish** (xem ghi chú dưới) |
 
 Mask bit `0x2120`: `RUNNING = v&0x0004`, `UP = v&0x0001`, `DOWN = v&0x0002`, `MAINTENANCE = v&0x0008`, `FAULT = v&0x0020`, `PARKING = v&0x0040`, `FIRE = v&0x0080`, `INDEPENDENT = v&0x0800`.
@@ -250,10 +250,12 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
 
 Mỗi lần chuyển cảm biến, thêm một dòng. Phân tích baseline phải tách dữ liệu theo các khoảng thời gian này; dữ liệu của hai vị trí khác nhau không so sánh được.
 
-| Từ (giờ local) | Vị trí | Cách gắn | Ghi chú |
-|---|---|---|---|
-| (trước 2026-11-18) | Hộp đầu nối điện / vỏ bảo vệ máy kéo car 1 | (chưa ghi) | Đo vỏ/hộp, không dùng làm baseline. Nhiệt độ đọc ~39.3 °C |
-| (điền khi chuyển) | | | |
+| Từ (giờ local) | Vị trí | Cách gắn | Trục X / Y / Z hướng về | Ghi chú |
+|---|---|---|---|---|
+| (trước 2026-11-18) | Hộp đầu nối điện / vỏ bảo vệ máy kéo car 1 | (chưa ghi) | (chưa ghi) | Đo vỏ/hộp, không dùng làm baseline. Nhiệt độ đọc ~39.3 °C |
+| (điền khi chuyển) | | | | |
+
+Hướng trục ghi theo máy: hướng kính đứng (theo lực cáp), hướng kính ngang, hay dọc trục.
 
 ---
 

@@ -8,7 +8,11 @@
 
 ## 1. Kết luận
 
-> **Cập nhật 2026-11-18:** đã xác nhận máy kéo là **gearless** (Task 0.1). Theo bảng dưới, với máy này ES-VS-01 gần như chỉ còn là cảm biến nhiệt; accelerometer thô cho Mức 2 nên chọn theo hướng tần số thấp (ADXL355, §6). VS01 đang gắn trên hộp đầu nối điện / vỏ bảo vệ và sẽ được chuyển vị trí (nhật ký vị trí: `elevator-session-vibration-plan.md` §8.1).
+> **Cập nhật 2026-11-18:** đã xác nhận máy kéo là **gearless**: Montanari **MGX75** (PMSM 24 cực, puly 320 mm, ổ bi kín bôi trơn trọn đời; xem `MGX75_MANUAL.md`). Tốc độ cabin đo được (1506 mm/s) chỉ khớp bản **180 rpm với treo cáp 2:1**: 180 rpm × π × 0.32 m = 3.016 m/s cáp = 2 × 1.508 m/s cabin. Cần xác nhận trên nhãn máy.
+>
+> Hệ quả: ví dụ gearless ở §4.1bis (puly 0.8 Hz, lỗi bạc đạn ~5 Hz) **không khớp máy này**. Với trục **1X = 3.0 Hz**, tần số lỗi điển hình là BPFO ≈ 10–19 Hz và BPFI ≈ 14–29 Hz (ước lượng theo số bi thường gặp, chưa có mã ổ bi). Các tần số này **nằm ngay trên ngưỡng cắt 10 Hz**, và hài bậc 2–3 nằm trong dải. Rung điện từ ở 36/72 Hz cũng nằm trong dải. Vì vậy kết luận "gearless thì ES-VS-01 gần như chỉ còn là cảm biến nhiệt" có thể quá bi quan với máy này, nhưng vẫn là vùng sát biên: năng lượng ở tần số cơ bản rất nhỏ khi trục quay 3 Hz, nên đừng kỳ vọng phát hiện sớm. Muốn đánh giá lại cần **mã ổ bi** (hỏi Montanari). Accelerometer thô cho Mức 2 vẫn nên chọn hướng tần số thấp (ADXL355, §6).
+>
+> VS01 đang gắn trên hộp đầu nối điện / vỏ bảo vệ và sẽ được chuyển vị trí (nhật ký vị trí: `elevator-session-vibration-plan.md` §8.1).
 
 **ES-VS-01 là vibration transmitter (cảm biến xuất giá trị tổng hợp), không phải accelerometer thô.** Nó **không thể** làm cảm biến chính cho phát hiện sớm hỏng bạc đạn, và **không thể** hỗ trợ trip segmentation. Vai trò là **kênh phụ** — phương án **(b)** trong Task 0.6 hạng mục 2b. Cần bổ sung một accelerometer thô làm kênh chính.
 
