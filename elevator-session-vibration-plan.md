@@ -7,7 +7,11 @@
 
 ## 1. Mục tiêu
 
-Ghi lại dữ liệu cảm biến rung ES-VS-01 (VS01) **cắt theo từng phiên chạy của thang máy car 1**: mỗi lần cabin bắt đầu chạy đến khi dừng là một "phiên" (session/trip), kèm hướng chạy (lên/xuống) và tốc độ trong suốt phiên.
+Ghi lại dữ liệu controller **cắt theo từng phiên chạy của cả hai cabin** (car 1 và car 2), kèm dữ liệu cảm biến rung ES-VS-01 (VS01) cho car 1: mỗi lần cabin bắt đầu chạy đến khi dừng là một "phiên" (session/trip), kèm hướng chạy (lên/xuống) và tốc độ trong suốt phiên. Car 2 không có cảm biến rung, nhưng dòng điện, tốc độ và thời gian chuyến của nó vẫn dùng được cho PdM máy kéo car 2.
+
+**Bối cảnh thiết bị (xác nhận 2026-11-18):**
+- Máy kéo **không hộp số (gearless)**. Theo `es-vs-01-assessment.md` §4.1bis, tần số quan tâm (trục ~0.8 Hz, lỗi bạc đạn ~3–8 Hz) nằm dưới ngưỡng cắt 10 Hz của ES-VS-01. Vì vậy với máy này ES-VS-01 chủ yếu là **kênh nhiệt độ**. Kênh rung chỉ có thể thấy dao động kết cấu tần số cao, không phát hiện sớm được lỗi bạc đạn.
+- VS01 hiện gắn trên **hộp đầu nối điện / vỏ bảo vệ** của máy kéo car 1, và sẽ được chuyển vị trí. Dữ liệu rung và nhiệt độ trước khi chuyển chỉ phản ánh vỏ/hộp đầu nối, không dùng làm baseline. Ghi ngày chuyển và vị trí mới vào bảng §8.1.
 
 Mỗi phiên lưu:
 - Siêu dữ liệu: id phiên, thời điểm bắt đầu/kết thúc, thời lượng, hướng, tốc độ đỉnh, tầng đi–đến, số thứ tự chuyến.
@@ -22,14 +26,14 @@ Giá trị: `es-vs-01-assessment.md` kết luận cảm biến rung **không t�
 
 Một kết nối Socket.IO, subscribe hai thiết bị, cùng nghe sự kiện `CONN_DATA`. Mỗi thiết bị đẩy gói full đầu tiên rồi các gói delta khi có thay đổi ⇒ giữ state gộp **riêng cho từng sn** (như `es_vs_01_ws.py` đang làm cho rung).
 
-### 2.1 Luồng rung — VS01 (gắn trên car 1)
+### 2.1 Luồng rung — VS01 (gắn ở máy kéo car 1, xem §8.1)
 - `CONN_SUBSCRIBE {sn:"VS01", level:"2026010900100098"}` → `CONN_DATA`.
 - Key `<reg>-3` (ADDR 3): `0-3` nhiệt độ, `1-3..3-3` vận tốc, `4-3..6-3` độ dời, `10-3..12-3` gia tốc. Thô ÷10 (trừ `9-3` firmware).
 - Cảm biến có ~1 giá trị mới mỗi **1118 ms**, nhưng iot_core chỉ đẩy delta khi giá trị đổi: đo live 2026-11-17 được gói VS01 trung vị **2.1 s/lần**. Gói kèm `TS` — **giờ UTC** (lệch +7 so với local Pi). Xem §5.
 
 ### 2.2 Luồng trạng thái thang — "SmartCabin" sn `2026010900100098` (ĐÃ xác nhận bằng gói thật 2026-11-10)
 - `CONN_SUBSCRIBE {sn:"2026010900100098", level:"2026010900100098"}` → `CONN_DATA`, Name="SmartCabin".
-- Thiết bị gộp **2 cabin**: key `<reg>-1` (car 1) và `<reg>-2` (car 2). **Chỉ dùng car 1** (VS01 gắn ở đó).
+- Thiết bị gộp **2 cabin**: key `<reg>-1` (car 1) và `<reg>-2` (car 2). Logger theo dõi **cả hai** trên một kết nối, mỗi cabin một máy trạng thái riêng; mẫu VS01 chỉ gắn vào phiên của car 1.
 - Socket gửi **giá trị RAW**, scale/bit do ta tự áp.
 
 | Thanh ghi | Key theo car (`-1`/`-2`) | Scale/đọc | Dùng để |
@@ -115,7 +119,10 @@ Một tiến trình, một kết nối Socket.IO, subscribe 2 sn. Router theo sn
 ```
 
 - Tái dùng tầng WebSocket/Engine.IO/Socket.IO trong `es_vs_01_ws.py`; tách phần nhận/giải mã thành module dùng chung, hỗ trợ subscribe nhiều sn, giữ state theo sn.
-- Máy trạng thái §3 chạy trên state của thang (car 1); mỗi mẫu rung tới được gắn vào phiên đang mở (nếu có).
+- `LoggerApp` giữ một `SessionManager` (máy trạng thái §3) cho mỗi cabin, cùng nhận state SmartCabin. Mẫu rung chỉ chuyển tới manager của `--vib-car` (mặc định car 1) và được gắn vào phiên đang mở (nếu có).
+- Mỗi cabin ghi vào thư mục riêng `<outdir>/car<N>/` (JSON + `index.csv` riêng), nên hai cabin không bao giờ ghi chung một file.
+- Bộ đếm chuyến: `run_number` chỉ ghép khi có cả `8448` và `8449`. Khi `8448` tràn 65535 → 0 mà hai word tới ở hai gói khác nhau, giá trị ghép tạm thời lệch ±65536; logger chọn trong `{c, c±65536}` giá trị gần lần đọc trước nhất (`reconcile_run_number`). Car 1 (≈512.960, word thấp ≈53.500) sẽ tràn sau khoảng 12.000 chuyến nữa.
+- Dừng chương trình (Ctrl+C, SIGTERM của systemd): đóng socket, ghi nốt phiên đang mở (đang chạy → `incomplete` + `REGISTER_GAP`; đã dừng, đang chờ tầng → trọn vẹn).
 - Tự kết nối lại khi rớt. Socket rớt khi đang RUNNING → phiên `incomplete`. Rớt lúc CLOSING/SETTLING thì đã thấy dừng, nên phiên vẫn trọn vẹn.
 
 ### 4.1 Pre-roll / post-roll và nhãn pha của mẫu rung
@@ -164,12 +171,12 @@ Hệ quả và cách logger xử lý:
 Mỗi phiên một file JSON + một `index.csv` tổng hợp. **Chỉ ghi phiên chạy** (kèm pre/post-roll); không ghi lúc đứng yên.
 
 ```
-data/sessions/index.csv
+data/sessions/car1/index.csv
 session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_max_mm_s,current_max_abs,floor_from,floor_to,height_from_cm,height_to_cm,run_number,traffic_flags,n_vib,incomplete
 2026-11-09T14-25-03,1,1794209103512,1794209109740,2026-11-09T14:25:03.512,2026-11-09T14:25:09.740,6.23,up,1021,137,0,4,314,1818,507793,0,6,False
 ```
 ```jsonc
-// data/sessions/2026-11-09T14-25-03_up.json
+// data/sessions/car1/2026-11-09T14-25-03_up.json   (car 2: cùng cấu trúc, "vibration": [])
 {
   "session_id": "2026-11-09T14-25-03",
   "car": 1,
@@ -225,7 +232,8 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
 |---|---|
 | sn/level thang | `2026010900100098` / `2026010900100098` (Name "SmartCabin") |
 | sn/level rung | `VS01` / `2026010900100098` |
-| Cabin theo dõi | **car 1** (VS01 gắn ở đó); dùng key `8480-1`, `8473-1`, `8465-1`, `8448-1`, `8449-1` |
+| Cabin theo dõi | **car 1 và car 2** (`--car 1 2`, mặc định); VS01 gắn vào car 1 (`--vib-car 1`; `0` = bỏ rung) |
+| Thư mục lưu | `data/sessions/car1/`, `data/sessions/car2/` |
 | Lấy thêm tầng + đếm chuyến | **Có** |
 | Pre-roll / post-roll | **Bật**, mặc định `PRE_ROLL_S=2.0`, `POST_ROLL_S=2.0` |
 | `START_WINDOW_MAX_S` | 5.0 s (`--start-window-max`), theo khoảng tối đa giữa hai mẫu controller khi chạy đo live (4.7 s) |
@@ -237,6 +245,15 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
 | `T_DEBOUNCE` | 0.8 s |
 | Ghi lúc đứng yên | **Không** — chỉ ghi phiên chạy (kèm pre/post-roll) |
 | URL / vận chuyển | `http://127.0.0.1:3000` (mặc định tại chỗ); hoặc `https://orangepi.local` từ máy khác |
+
+### 8.1 Nhật ký vị trí gắn VS01
+
+Mỗi lần chuyển cảm biến, thêm một dòng. Phân tích baseline phải tách dữ liệu theo các khoảng thời gian này; dữ liệu của hai vị trí khác nhau không so sánh được.
+
+| Từ (giờ local) | Vị trí | Cách gắn | Ghi chú |
+|---|---|---|---|
+| (trước 2026-11-18) | Hộp đầu nối điện / vỏ bảo vệ máy kéo car 1 | (chưa ghi) | Đo vỏ/hộp, không dùng làm baseline. Nhiệt độ đọc ~39.3 °C |
+| (điền khi chuyển) | | | |
 
 ---
 
@@ -265,6 +282,7 @@ session_id,car,start_ms,end_ms,start_local,end_local,duration_s,direction,speed_
 | `fixtures/conn_data_20261103.jsonl` | Bản ghi SmartCabin 2026-11-03 (~10 phút, 2 cabin, không có VS01), copy từ `face_recog_app/tests/fixtures/`. |
 | `fixtures/live_20261117_cabin_vs01.jsonl` | Bản ghi live 2026-11-17 (~10 phút, SmartCabin + VS01), mỗi dòng `{t, wall, sn, data}`. |
 | `es_vs_01.py` | (sẵn có) đọc cảm biến trực tiếp qua Modbus RTU. |
+| `deploy/elevator-logger.service` | Unit systemd để chạy logger nền (xem "Chạy nền bằng systemd"). |
 
 Project quản lý bằng **uv** (`pyproject.toml`), **không có dependency ngoài** (toàn bộ dùng thư viện chuẩn). Thiết lập một lần:
 
@@ -275,8 +293,8 @@ uv sync          # tạo .venv + uv.lock, dùng Python hệ thống, gần như 
 Chạy (entry points khai báo trong `[project.scripts]`):
 
 ```bash
-uv run elevator-logger                 # cắt rung theo phiên chạy thang (car 1)
-uv run elevator-logger --outdir data/sessions --pre-roll 2 --post-roll 2
+uv run elevator-logger                 # cắt phiên car 1 + car 2, rung VS01 vào car 1
+uv run elevator-logger --car 1 --outdir data/sessions --pre-roll 2 --post-roll 2
 uv run es-vs-01-ws                      # nhận rung qua Socket.IO iot_core
 uv run es-vs-01                         # đọc cảm biến trực tiếp qua Modbus RTU
 
@@ -287,7 +305,24 @@ uv run elevator-logger --url https://orangepi.local --insecure
 uv run python elevator_session_logger.py
 ```
 
-Tham số chính của `elevator-logger`: `--nguong-chay` (mm/s, mặc định `0.0`), `--min-duration` (s), `--pre-roll`/`--post-roll` (s), `--start-window-max` (s), `--floor-settle` (s), `--car`, `--floor-min`/`--floor-max`, `--outdir`, `--url`/`--insecure`.
+Tham số chính của `elevator-logger`: `--car` (một hoặc nhiều cabin, mặc định `1 2`), `--vib-car` (mặc định `1`), `--nguong-chay` (mm/s, mặc định `0.0`), `--min-duration` (s), `--pre-roll`/`--post-roll` (s), `--start-window-max` (s), `--floor-settle` (s), `--floor-min`/`--floor-max`, `--outdir`, `--url`/`--insecure`.
+
+### Chạy nền bằng systemd
+
+File unit: `deploy/elevator-logger.service`. Chạy `.venv/bin/elevator-logger --car 1 2 --vib-car 1 --outdir /home/orangepi/vibration/data/sessions` dưới user `orangepi`, tự khởi động cùng máy, tự chạy lại sau 10 s nếu lỗi, log vào journald. Chỉ được ghi vào `data/`.
+
+```bash
+mkdir -p /home/orangepi/vibration/data/sessions   # bắt buộc: ReadWritePaths phải tồn tại
+sudo cp /home/orangepi/vibration/deploy/elevator-logger.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now elevator-logger.service
+
+systemctl status elevator-logger          # trạng thái
+journalctl -u elevator-logger -f          # log từng phiên
+sudo systemctl restart elevator-logger    # sau khi sửa code (phiên đang mở được ghi nốt)
+```
+
+Dung lượng: một phiên car 1 (có rung) ~6.8 KB, car 2 nhỏ hơn. Ở ~60 chuyến/giờ/cabin, cả hai cabin tốn khoảng 5 GB/năm.
 
 ### Điểm đã xác nhận từ dữ liệu thật (`conn_data_20261103.jsonl`, live 2026-11-17)
 1. **Scale tốc độ `8473`**: đơn vị `mm/s` không chia (chạy bình thường ~1000–1506 mm/s; lúc mới khởi hành bit2=1 có thể mới ở `0–20 mm/s`, nên mặc định `NGUONG_CHAY=0.0` để bám `bit2` giống `CabinTimeline`).

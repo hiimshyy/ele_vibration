@@ -1,0 +1,30 @@
+[Unit]
+Description=Elevator session logger (SmartCabin controller car 1+2, VS01 vibration on car 1)
+Documentation=file:///home/orangepi/vibration/elevator-session-vibration-plan.md
+# iot_core (Socket.IO :3000) chạy dưới PM2 của root. Logger tự kết nối lại nếu iot_core chưa lên.
+After=network-online.target pm2-root.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orangepi
+Group=orangepi
+WorkingDirectory=/home/orangepi/vibration
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/orangepi/vibration/.venv/bin/elevator-logger --car 1 2 --vib-car 1 --outdir /home/orangepi/vibration/data/sessions
+# SIGTERM: logger đóng socket, ghi nốt phiên đang mở rồi thoát
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=always
+RestartSec=10
+
+# Chỉ cần mạng localhost và ghi vào data/. Thư mục trong ReadWritePaths PHẢI tồn tại,
+# nếu không service lỗi 226/NAMESPACE.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/orangepi/vibration/data
+
+[Install]
+WantedBy=multi-user.target

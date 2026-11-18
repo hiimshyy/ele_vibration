@@ -8,6 +8,8 @@
 
 ## 1. Kết luận
 
+> **Cập nhật 2026-11-18:** đã xác nhận máy kéo là **gearless** (Task 0.1). Theo bảng dưới, với máy này ES-VS-01 gần như chỉ còn là cảm biến nhiệt; accelerometer thô cho Mức 2 nên chọn theo hướng tần số thấp (ADXL355, §6). VS01 đang gắn trên hộp đầu nối điện / vỏ bảo vệ và sẽ được chuyển vị trí (nhật ký vị trí: `elevator-session-vibration-plan.md` §8.1).
+
 **ES-VS-01 là vibration transmitter (cảm biến xuất giá trị tổng hợp), không phải accelerometer thô.** Nó **không thể** làm cảm biến chính cho phát hiện sớm hỏng bạc đạn, và **không thể** hỗ trợ trip segmentation. Vai trò là **kênh phụ** — phương án **(b)** trong Task 0.6 hạng mục 2b. Cần bổ sung một accelerometer thô làm kênh chính.
 
 Nhưng giá trị của kênh phụ này **phụ thuộc loại máy kéo**, và cao hơn đánh giá ban đầu của tôi với một trong hai trường hợp:

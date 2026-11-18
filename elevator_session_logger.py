@@ -53,6 +53,7 @@ import argparse
 import csv
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -70,7 +71,8 @@ VIB_SN = "VS01"
 VIB_LEVEL = "2026010900100098"
 ELEV_SN = "2026010900100098"
 ELEV_LEVEL = "2026010900100098"
-CAR = 1  # VS01 gắn trên car 1
+CARS = (1, 2)  # SmartCabin gộp 2 cabin
+VIB_CAR = 1    # VS01 gắn ở máy kéo car 1
 
 FLOOR_MIN = 0
 FLOOR_MAX = 9
@@ -225,7 +227,8 @@ def decode_elevator(state: dict, car: int, floor_min: int = FLOOR_MIN,
 
     run_lo = _get_int(state, f"{REG_RUN_LO}-{car}")
     run_hi = _get_int(state, f"{REG_RUN_HI}-{car}")
-    run_number = (((run_hi or 0) << 16) | run_lo) if run_lo is not None else None
+    # Thiếu một trong hai word thì không đoán (giá trị 16-bit sẽ lệch k*65536 so với thật).
+    run_number = ((run_hi << 16) | run_lo) if run_lo is not None and run_hi is not None else None
 
     fault_info = _get_int(state, f"{REG_FAULT_INFO}-{car}")
     fault_total = (fault_info & 0xFF) if fault_info is not None else None
@@ -263,6 +266,27 @@ def decode_elevator(state: dict, car: int, floor_min: int = FLOOR_MIN,
         "fault_current": fault_current,
         "latest_fault_code": latest_fault_code,
     }
+
+
+RUN_WORD = 1 << 16
+RUN_MAX_STEP = 10000  # chuyến — bước nhảy hợp lý tối đa giữa hai lần đọc (mất kết nối lâu)
+
+
+def reconcile_run_number(prev, candidate):
+    """Chống đọc lệch word khi 8448 tràn 65535 -> 0.
+
+    8448 (thấp) và 8449 (cao) là hai key riêng trong gói delta. Nếu chúng tới ở hai gói khác
+    nhau đúng lúc tràn, giá trị ghép tạm thời lệch đúng ±65536. Chọn trong {c, c±65536} giá
+    trị gần `prev` nhất; nếu vẫn xa hơn RUN_MAX_STEP (bộ đếm bị reset, mất kết nối rất lâu)
+    thì nhận `candidate` làm mốc mới.
+    """
+    if candidate is None or prev is None:
+        return candidate
+    best = min((candidate, candidate + RUN_WORD, candidate - RUN_WORD),
+               key=lambda x: abs(x - prev))
+    if abs(best - prev) <= RUN_MAX_STEP:
+        return best
+    return candidate
 
 
 def _ctrl_traffic_flags(ctrl: dict) -> int:
@@ -331,7 +355,8 @@ class SessionManager:
         self.last_stopped_ms = None  # t_ms của mẫu controller "đứng yên" gần nhất
         self.last_stopped_ctrl = None
         self.last_running_ms = None  # t_ms của mẫu controller "đang chạy" gần nhất trong phiên
-        self.last_run_number = None
+        self.last_run_number = None       # run_number của phiên đã ghi gần nhất
+        self.last_seen_run_number = None  # run_number đọc gần nhất (mốc cho reconcile)
         os.makedirs(cfg.outdir, exist_ok=True)
         self.index_path = os.path.join(cfg.outdir, "index.csv")
         self._ensure_index()
@@ -378,6 +403,10 @@ class SessionManager:
         if ctrl is None:
             return
         with self.lock:
+            ctrl["run_number"] = reconcile_run_number(self.last_seen_run_number,
+                                                      ctrl["run_number"])
+            if ctrl["run_number"] is not None:
+                self.last_seen_run_number = ctrl["run_number"]
             self._advance(mono_now, now_dt)
 
             if self.cfg.nguong_chay <= 0:
@@ -444,17 +473,25 @@ class SessionManager:
 
     def on_disconnect(self, exc, now=None):
         with self.lock:
-            print(f"Mất kết nối: {exc}", file=sys.stderr, flush=True)
-            if self.session is None:
-                return
-            if self.state == RUNNING:
-                # chưa thấy dừng: chuyến bị cắt cụt -> incomplete + REGISTER_GAP
-                self.session["incomplete"] = True
-                self.session["traffic_flags"] |= TrafficFlag.REGISTER_GAP
-                self._finalize(now if now is not None else datetime.now(), forced=True)
-            else:
-                # CLOSING/SETTLING: đã thấy dừng nên chuyến trọn vẹn, chỉ mất phần chờ tầng
-                self._finalize(self.stop_dt)
+            print(f"Mất kết nối (car {self.cfg.car}): {exc}", file=sys.stderr, flush=True)
+            self._flush_open(now)
+
+    def shutdown(self, now=None):
+        """Chương trình dừng (Ctrl+C / SIGTERM của systemd): ghi nốt phiên đang mở."""
+        with self.lock:
+            self._flush_open(now)
+
+    def _flush_open(self, now):
+        if self.session is None:
+            return
+        if self.state == RUNNING:
+            # chưa thấy dừng: chuyến bị cắt cụt -> incomplete + REGISTER_GAP
+            self.session["incomplete"] = True
+            self.session["traffic_flags"] |= TrafficFlag.REGISTER_GAP
+            self._finalize(now if now is not None else datetime.now(), forced=True)
+        else:
+            # CLOSING/SETTLING: đã thấy dừng nên chuyến trọn vẹn, chỉ mất phần chờ tầng
+            self._finalize(self.stop_dt)
 
     # ---- nhịp kiểm tra deadline (chạy ở thread ticker) ----
 
@@ -698,20 +735,79 @@ class SessionManager:
 
 
 # ---------------------------------------------------------------------------
+# Nhiều cabin trên một kết nối
+# ---------------------------------------------------------------------------
+
+def car_config(args, car):
+    """Cấu hình cho một cabin: cùng tham số, thư mục riêng <outdir>/car<N>."""
+    cfg = argparse.Namespace(**vars(args))
+    cfg.car = car
+    cfg.outdir = os.path.join(args.outdir, f"car{car}")
+    return cfg
+
+
+class LoggerApp:
+    """Một kết nối Socket.IO, một SessionManager cho mỗi cabin.
+
+    Mẫu VS01 chỉ gắn vào phiên của cabin `vib_car` (cảm biến nằm ở máy kéo cabin đó);
+    phiên của cabin khác chỉ có dữ liệu controller.
+    """
+
+    def __init__(self, args):
+        self.args = args
+        self.managers = {car: SessionManager(car_config(args, car)) for car in args.cars}
+        self.vib_manager = self.managers.get(args.vib_car)
+
+    def subscriptions(self):
+        subs = [{"sn": self.args.elev_sn, "level": self.args.elev_level}]
+        if self.vib_manager is not None:
+            subs.insert(0, {"sn": self.args.vib_sn, "level": self.args.vib_level})
+        return subs
+
+    def on_data(self, sn, merged, packet_data=None, now=None, mono=None):
+        if sn == self.args.vib_sn:
+            if self.vib_manager is not None:
+                self.vib_manager.on_vibration(merged, now=now, mono=mono)
+        elif sn == self.args.elev_sn:
+            for mgr in self.managers.values():
+                mgr.on_elevator(merged, now=now, mono=mono, packet_data=packet_data)
+
+    def on_connect(self):
+        for mgr in self.managers.values():
+            mgr.on_connect()
+
+    def on_disconnect(self, exc):
+        for mgr in self.managers.values():
+            mgr.on_disconnect(exc)
+
+    def tick(self, now=None, mono=None):
+        for mgr in self.managers.values():
+            mgr.tick(now=now, mono=mono)
+
+    def shutdown(self, now=None):
+        for mgr in self.managers.values():
+            mgr.shutdown(now=now)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Thu thập rung ES-VS-01 cắt theo phiên chạy thang máy (car 1)")
+        description="Thu thập dữ liệu controller (+ rung ES-VS-01) cắt theo phiên chạy thang máy")
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--path", default=SOCKETIO_PATH)
     ap.add_argument("--insecure", action="store_true",
                     help="Bỏ qua kiểm tra chứng chỉ TLS (chứng chỉ tự ký)")
     ap.add_argument("--timeout", type=float, default=30.0)
     ap.add_argument("--reconnect", type=float, default=3.0)
-    ap.add_argument("--outdir", default="data/sessions", help="Thư mục lưu phiên")
-    ap.add_argument("--car", type=int, default=CAR, help="Cabin theo dõi (mặc định 1)")
+    ap.add_argument("--outdir", default="data/sessions",
+                    help="Thư mục lưu phiên; mỗi cabin một thư mục con car<N>")
+    ap.add_argument("--car", dest="cars", type=int, nargs="+", default=list(CARS),
+                    help=f"Các cabin theo dõi (mặc định {' '.join(map(str, CARS))})")
+    ap.add_argument("--vib-car", type=int, default=VIB_CAR,
+                    help=f"Cabin có cảm biến VS01, nhận mẫu rung (mặc định {VIB_CAR}; 0 = bỏ rung)")
     ap.add_argument("--floor-min", type=int, default=FLOOR_MIN,
                     help=f"Chỉ số tầng thấp nhất (mặc định {FLOOR_MIN} = B)")
     ap.add_argument("--floor-max", type=int, default=FLOOR_MAX,
@@ -735,30 +831,43 @@ def main() -> int:
                     help="Giới hạn vùng start_window giữ thêm trước mốc phát hiện chạy, giây "
                          f"(mặc định {START_WINDOW_MAX_S})")
     args = ap.parse_args()
+    args.cars = sorted(set(args.cars))
+    if args.vib_car and args.vib_car not in args.cars:
+        print(f"Cảnh báo: --vib-car {args.vib_car} không nằm trong --car {args.cars}, "
+              f"bỏ qua dữ liệu VS01.", file=sys.stderr)
 
-    mgr = SessionManager(args)
+    app = LoggerApp(args)
     client = None
 
     def on_data(sn, level, merged):
-        if sn == args.vib_sn:
-            mgr.on_vibration(merged)
-        elif sn == args.elev_sn:
-            pkt = client.last_packet if client is not None else None
-            pkt_data = pkt.get("data") if isinstance(pkt, dict) else None
-            mgr.on_elevator(merged, packet_data=pkt_data)
+        pkt = client.last_packet if client is not None else None
+        pkt_data = pkt.get("data") if isinstance(pkt, dict) else None
+        app.on_data(sn, merged, packet_data=pkt_data)
 
-    subs = [
-        {"sn": args.vib_sn, "level": args.vib_level},
-        {"sn": args.elev_sn, "level": args.elev_level},
-    ]
+    def on_connect():
+        app.on_connect()
+        vib = f"VS01 -> car {args.vib_car}" if app.vib_manager is not None else "không có rung"
+        print(f"Đã subscribe thang (car {', '.join(map(str, args.cars))}; {vib}). "
+              f"Đang chờ phiên chạy... Ctrl+C để dừng.", file=sys.stderr, flush=True)
+
+    stopping = threading.Event()
+
+    def on_disconnect(exc):
+        # lúc đang dừng, socket bị đóng chủ động: không phải mất kết nối, shutdown() ghi phiên
+        if not stopping.is_set():
+            app.on_disconnect(exc)
+
     client = SocketIOClient(
-        args.url, subs, on_data, path=args.path, insecure=args.insecure,
-        timeout=args.timeout,
-        on_connect=lambda: (mgr.on_connect(),
-                            print(f"Đã subscribe VS01 + thang (car {args.car}). "
-                                  f"Đang chờ phiên chạy... Ctrl+C để dừng.",
-                                  file=sys.stderr)),
-        on_disconnect=mgr.on_disconnect)
+        args.url, app.subscriptions(), on_data, path=args.path, insecure=args.insecure,
+        timeout=args.timeout, on_connect=on_connect, on_disconnect=on_disconnect)
+
+    def request_stop(signum=None, frame=None):
+        stopping.set()
+        client.stop()
+
+    # SIGTERM (systemctl stop/restart): đóng socket để run_forever thoát, không ném
+    # exception giữa lúc đang giữ lock của SessionManager.
+    signal.signal(signal.SIGTERM, request_stop)
 
     # thread nhịp kiểm tra deadline đóng phiên
     stop_flag = threading.Event()
@@ -766,20 +875,23 @@ def main() -> int:
     def ticker():
         while not stop_flag.is_set():
             time.sleep(TICK_INTERVAL)
-            mgr.tick()
+            app.tick()
 
     t = threading.Thread(target=ticker, daemon=True)
     t.start()
 
     print(f"Đang kết nối {client._ws_url()} ...", file=sys.stderr)
-    print(f"Lưu phiên vào: {os.path.abspath(args.outdir)}", file=sys.stderr)
+    for car, mgr in app.managers.items():
+        print(f"Lưu phiên car {car} vào: {os.path.abspath(mgr.cfg.outdir)}", file=sys.stderr)
     try:
         client.run_forever(reconnect=args.reconnect)
     except KeyboardInterrupt:
-        print("\nĐã dừng.", file=sys.stderr)
-        client.stop()
+        request_stop()
     finally:
         stop_flag.set()
+        t.join(timeout=2 * TICK_INTERVAL)
+        app.shutdown()  # ghi nốt phiên đang mở
+        print("Đã dừng.", file=sys.stderr, flush=True)
     return 0
 
 

@@ -112,6 +112,25 @@ class TestDecodeAndFilters(unittest.TestCase):
         self.assertEqual(ctrl["fault_current"], 2)
         self.assertEqual(ctrl["latest_fault_code"], 42)
 
+    def test_run_number_requires_both_words(self):
+        self.assertIsNone(esl.decode_elevator({"8480-1": 1280, "8448-1": 50}, car=1)["run_number"])
+        self.assertIsNone(esl.decode_elevator({"8480-1": 1280, "8449-1": 7}, car=1)["run_number"])
+        self.assertEqual(esl.decode_elevator({"8480-1": 1280, "8448-1": 50, "8449-1": 7},
+                                             car=1)["run_number"], (7 << 16) | 50)
+
+    def test_reconcile_run_number(self):
+        hi7 = 7 << 16
+        r = esl.reconcile_run_number
+        self.assertIsNone(r(hi7 | 10, None))
+        self.assertEqual(r(None, hi7 | 10), hi7 | 10)
+        self.assertEqual(r(hi7 | 10, hi7 | 11), hi7 | 11)            # bình thường
+        # 8448 đã tràn về 0 nhưng 8449 chưa tới: (7<<16)|0 -> thật là (8<<16)|0
+        self.assertEqual(r(hi7 | 65535, hi7 | 0), (8 << 16) | 0)
+        # 8449 tới trước, 8448 còn 65535: (8<<16)|65535 -> thật là (7<<16)|65535
+        self.assertEqual(r(hi7 | 65534, (8 << 16) | 65535), hi7 | 65535)
+        # bộ đếm bị reset -> nhận mốc mới
+        self.assertEqual(r(hi7 | 500, 3), 3)
+
     def test_packet_touches_car(self):
         self.assertTrue(esl.packet_touches_car(None, 1))
         self.assertFalse(esl.packet_touches_car({"ADDR": 2, "8471-2": 8, "8472-2": 64}, 1))
@@ -333,6 +352,65 @@ class TestSessionManager(unittest.TestCase):
             self.assertFalse(sessions[0]["traffic_flags"] & esl.TrafficFlag.REGISTER_GAP)
             self.assertEqual(sessions[0]["end_ms"], int(at(6.0).timestamp() * 1000))
 
+    def test_run_counter_rollover_with_split_packets(self):
+        """8448 tràn 65535 -> 0 trong khi 8449 tới ở gói sau: run_counter_delta vẫn = 1."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            at = at_factory(datetime(2026, 11, 17, 11, 0, 0))
+            merged = {"8480-1": 1280, "8473-1": 0, "8465-1": 2, "8448-1": 65533, "8449-1": 7}
+            t = 0.0
+
+            def send(delta, dt=1.0):
+                nonlocal t
+                t += dt
+                merged.update(delta)
+                mgr.on_elevator(dict(merged), now=at(t), mono=t,
+                                packet_data={"ADDR": 1, **delta})
+
+            send({})
+            # ba chuyến: 65534, 65535, rồi tràn (8448=0 tới trước, 8449=8 tới ở gói sau)
+            for lo, hi_late in ((65534, None), (65535, None), (0, 8)):
+                send({"8480-1": 1285, "8473-1": 900})
+                send({"8448-1": lo})
+                if hi_late is not None:
+                    send({"8473-1": 1400})          # gói có 8448 mới nhưng 8449 còn cũ
+                    send({"8449-1": hi_late})
+                send({"8480-1": 1280, "8473-1": 0}, dt=3.0)
+                send({}, dt=esl.FLOOR_SETTLE_S + 1.0)
+            mgr.tick(now=at(t + 20), mono=t + 20)
+            sessions = read_sessions(tmpdir)
+            self.assertEqual([s["run_number"] for s in sessions],
+                             [(7 << 16) | 65534, (7 << 16) | 65535, 8 << 16])
+            self.assertEqual([s["run_counter_delta"] for s in sessions], [None, 1, 1])
+            # mẫu controller trong phiên cũng không có giá trị lệch 65536
+            rns = [c["run_number"] for c in sessions[2]["controller"]]
+            self.assertTrue(all(abs(x - (8 << 16)) <= 1 for x in rns), rns)
+
+    def test_shutdown_flushes_open_sessions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            at = at_factory(datetime(2026, 11, 17, 11, 30, 0))
+            # đang chạy -> incomplete
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            mgr.on_elevator({"8480-1": 1280, "8465-1": 2}, now=at(0.0), mono=0.0)
+            mgr.on_elevator({"8480-1": 1285, "8465-1": 2}, now=at(1.0), mono=1.0)
+            mgr.shutdown(now=at(4.0))
+            self.assertEqual(mgr.state, esl.IDLE)
+            # đã dừng, đang chờ tầng -> trọn vẹn
+            self._run_one_trip(mgr, at, start=11.0, stop=16.0)
+            self.assertEqual(mgr.state, esl.CLOSING)
+            mgr.shutdown(now=at(17.0))
+            sessions = read_sessions(tmpdir)
+            self.assertEqual(len(sessions), 2)
+            self.assertTrue(sessions[0]["incomplete"])
+            self.assertTrue(sessions[0]["traffic_flags"] & esl.TrafficFlag.REGISTER_GAP)
+            self.assertEqual(sessions[0]["duration_s"], 3.0)
+            self.assertFalse(sessions[1]["incomplete"])
+            self.assertEqual(sessions[1]["duration_s"], 5.0)
+            mgr.shutdown()  # gọi lại khi không có phiên: không làm gì
+            self.assertEqual(len(read_sessions(tmpdir)), 2)
+
     def test_fault_fields_tracked_when_published(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
@@ -473,6 +551,52 @@ class TestFixtureReplay(unittest.TestCase):
                 if v["phase"] == "run":
                     self.assertGreaterEqual(v["t_ms"], s["start_ms"])
                     self.assertLessEqual(v["t_ms"], s["end_ms"])
+
+    def test_logger_app_two_cars_one_connection(self):
+        """Hai cabin trên một kết nối: VS01 chỉ vào car 1, mỗi cabin một thư mục."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = SimpleNamespace(**vars(make_cfg(tmpdir)))
+            args.cars = [1, 2]
+            args.vib_car = 1
+            args.vib_sn, args.vib_level = esl.VIB_SN, esl.VIB_LEVEL
+            args.elev_sn, args.elev_level = esl.ELEV_SN, esl.ELEV_LEVEL
+            app = esl.LoggerApp(args)
+            self.assertEqual([s["sn"] for s in app.subscriptions()], [esl.VIB_SN, esl.ELEV_SN])
+            app.on_connect()
+            state = {}
+            last = None
+            with open(LIVE_FIXTURE_PATH) as f:
+                for line in f:
+                    rec = json.loads(line)
+                    if not rec.get("data"):
+                        continue
+                    last = rec
+                    now = datetime.fromtimestamp(rec["wall"])
+                    app.tick(now=now, mono=rec["t"])
+                    merged = state.setdefault(rec["sn"], {})
+                    merged.update(rec["data"])
+                    app.on_data(rec["sn"], merged, packet_data=rec["data"], now=now, mono=rec["t"])
+            app.tick(now=datetime.fromtimestamp(last["wall"] + 15.0), mono=last["t"] + 15.0)
+            car1 = read_sessions(os.path.join(tmpdir, "car1"))
+            car2 = read_sessions(os.path.join(tmpdir, "car2"))
+            self.assertTrue(os.path.exists(os.path.join(tmpdir, "car2", "index.csv")))
+        self.assertEqual(len(car1), 9)
+        self.assertEqual(len(car2), 9)
+        self.assertTrue(all(s["car"] == 1 and s["vibration"] for s in car1))
+        self.assertTrue(all(s["car"] == 2 and not s["vibration"] for s in car2))
+        self.assertTrue(all(s["run_counter_delta"] == 1 for s in car2[1:]))
+        self.assert_floors_chain(car2)
+
+    def test_logger_app_without_vibration(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = SimpleNamespace(**vars(make_cfg(tmpdir)))
+            args.cars, args.vib_car = [2], 1      # VS01 không thuộc cabin nào được theo dõi
+            args.vib_sn, args.vib_level = esl.VIB_SN, esl.VIB_LEVEL
+            args.elev_sn, args.elev_level = esl.ELEV_SN, esl.ELEV_LEVEL
+            app = esl.LoggerApp(args)
+            self.assertIsNone(app.vib_manager)
+            self.assertEqual([s["sn"] for s in app.subscriptions()], [esl.ELEV_SN])
+            app.on_data(esl.VIB_SN, {"1-3": 5})  # bị bỏ qua, không lỗi
 
 
 if __name__ == "__main__":
