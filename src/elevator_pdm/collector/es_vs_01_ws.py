@@ -39,7 +39,7 @@ import os
 import sys
 from datetime import datetime
 
-from socketio_client import SocketIOClient
+from elevator_pdm.collector.socketio_client import SocketIOClient
 
 DEFAULT_URL = "http://127.0.0.1:3000"  # chạy tại chỗ trên Pi; từ máy khác: --url https://orangepi.local
 DEFAULT_SN = "VS01"

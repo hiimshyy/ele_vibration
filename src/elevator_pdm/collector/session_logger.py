@@ -55,13 +55,14 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
 from datetime import datetime
 
-from socketio_client import SocketIOClient
-from es_vs_01_ws import decode as decode_vibration, to_signed16
+from elevator_pdm.collector.socketio_client import SocketIOClient
+from elevator_pdm.collector.es_vs_01_ws import decode as decode_vibration, to_signed16
 
 # ---- Mặc định ----
 DEFAULT_URL = "http://127.0.0.1:3000"
@@ -709,8 +710,29 @@ class SessionManager:
         while os.path.exists(path):
             path = os.path.join(self.cfg.outdir, f"{s['session_id']}_{direction}_{n}.json")
             n += 1
-        with open(path, "w") as f:
-            json.dump(s, f, ensure_ascii=False, indent=2)
+        # Ghi JSON atomic qua file tạm cùng thư mục để tránh file cụt khi mất điện
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=self.cfg.outdir,
+                prefix=".tmp_",
+                suffix=".json",
+                delete=False,
+            ) as tmp_f:
+                tmp_path = tmp_f.name
+                json.dump(s, tmp_f, ensure_ascii=False, indent=2)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
         with open(self.index_path, "a", newline="") as f:
             csv.DictWriter(f, fieldnames=INDEX_FIELDS).writerow({
                 "session_id": s["session_id"],

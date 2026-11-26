@@ -9,13 +9,15 @@ import unittest
 from datetime import datetime
 from types import SimpleNamespace
 
-import elevator_session_logger as esl
-from socketio_client import SocketIOClient
+from elevator_pdm.collector import session_logger as esl
+from elevator_pdm.collector.socketio_client import SocketIOClient
 
 
 # Bản ghi CONN_DATA thật của SmartCabin (2026-11-03, ~10 phút, cả 2 cabin, không có VS01).
 # Gốc: face_recog_app/tests/fixtures/conn_data_20261103.jsonl
-FIXTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+FIXTURE_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fixtures"
+)
 FIXTURE_PATH = os.path.join(FIXTURE_DIR, "conn_data_20261103.jsonl")
 # Bản ghi live 2026-11-17 (~10 phút, SmartCabin + VS01), mỗi dòng {t, wall, sn, data=gói delta}.
 LIVE_FIXTURE_PATH = os.path.join(FIXTURE_DIR, "live_20261117_cabin_vs01.jsonl")
@@ -224,6 +226,8 @@ class TestSessionManager(unittest.TestCase):
 
             files = sorted(f for f in os.listdir(tmpdir) if f.endswith(".json"))
             self.assertEqual(len(files), 1)
+            # Ghi atomic không được để lại file tạm .tmp_*
+            self.assertFalse(any(f.startswith(".tmp_") for f in os.listdir(tmpdir)))
             with open(os.path.join(tmpdir, files[0])) as f:
                 s = json.load(f)
 

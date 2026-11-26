@@ -1,6 +1,6 @@
 [Unit]
 Description=Elevator session logger (SmartCabin controller car 1+2, VS01 vibration on car 1)
-Documentation=file:///home/orangepi/vibration/elevator-session-vibration-plan.md
+Documentation=file:///home/orangepi/vibration/docs/elevator-session-vibration-plan.md
 # iot_core (Socket.IO :3000) chạy dưới PM2 của root. Logger tự kết nối lại nếu iot_core chưa lên.
 After=network-online.target pm2-root.service
 Wants=network-online.target

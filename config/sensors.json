@@ -1,0 +1,24 @@
+{
+  "cars": [1, 2],
+  "sensor_mount_epochs": [
+    {
+      "epoch_id": "car1_vs01_junction_box_v1",
+      "car": 1,
+      "sensor_sn": "VS01",
+      "valid_from_local": "1970-01-01T00:00:00",
+      "location": "Hộp đầu nối điện / vỏ bảo vệ máy kéo car 1",
+      "axis_orientation": "chưa ghi",
+      "notes": "Vị trí lắp tạm ban đầu trên vỏ/hộp đầu nối; biên độ rung thấp (~0.2-0.3 mm/s), không dùng chung baseline sau khi dời lên thân chịu lực."
+    }
+  ],
+  "baseline": {
+    "min_route_samples": 20,
+    "min_ctrl_run_samples": 2
+  },
+  "thresholds": {
+    "temp_warn_c": 65.0,
+    "temp_crit_c": 75.0,
+    "vib_v_warn_mm_s": 4.5,
+    "vib_v_crit_mm_s": 7.1
+  }
+}
