@@ -59,11 +59,14 @@ class PdmService:
         detectors: Optional[Sequence[BaseDetector]] = None,
         with_ml: bool = False,
     ) -> AnalysisResult:
-        raw_cfg, _epochs = load_sensor_config(self.config_path)
+        raw_cfg, epochs = load_sensor_config(self.config_path)
         det_list = self._build_detectors(detectors, with_ml=with_ml)
         engine = AnomalyEngine(detectors=det_list)
         with process_lock(self.lock_path):
             with SqliteStore(self.db_path) as store:
+                if epochs:
+                    store.sync_mount_epochs(epochs)
+                    store.reconcile_mount_epochs(epochs)
                 return engine.run(store=store, config=raw_cfg, rebuild=rebuild)
 
     def run_cycle(
