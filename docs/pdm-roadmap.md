@@ -28,10 +28,12 @@ Mục tiêu của dự án là nâng cấp hệ thống thu thập dữ liệu h
 ## 2. Hiện trạng Thiết bị & Kiểm toán Dữ liệu Thực tế (18/11 – 25/11/2026)
 
 ### 2.1 Bối cảnh phần cứng
-- **Máy kéo:** Gearless **Montanari MGX75** (PMSM 24 cực, puly 320 mm, phanh kép EMFO0, ổ bi kín bôi trơn trọn đời; tốc độ cabin đo ~1.506 mm/s khớp bản **180 rpm, treo cáp 2:1**, `In = 14.5 A`, `Imax = 28 A`, `F = 36 Hz`, trục quay `1X = 3.0 Hz`).
+- **Máy kéo (cập nhật 2026-11-27 từ ảnh nhãn máy thực tế):** **FUJI ML ELEVATOR SDN.BHD — `FJ01-B`** (PM Gearless, Made in Malaysia, `2022.04`, dùng chung cho cả Car 1 & Car 2 — *đính chính thông tin cũ tưởng là Montanari MGX75*):
+  - Thông số nhãn: `15.9 kW`, `380 V`, **`In = 37 A`**, `795 N·m`, `30 cực`, `47.8 Hz`, `191 rpm`, puly `Ø400 mm`, cáp `6×Ø10 mm`, treo `2:1`, tải `1150 kg`, tốc độ định mức `2.0 m/s`, khối lượng `390 kg`, quán tính `12 kg·m²`.
+  - Ở tốc độ khai thác thực tế `~1.506 m/s`: trục puly quay **`1X ≈ 2.40 Hz`** (~144 rpm), tần số điện từ stator (15 đôi cực) là **`36 Hz`** (hài `72 Hz`). *(Chờ bổ sung tài liệu kỹ thuật chi tiết của Fuji `FJ01-B`.)*
 - **Cảm biến rung ES-VS-01 (`VS01`, slave 3, gắn Car 1):**
   - Xuất giá trị tổng hợp vô hướng (không có waveform/FFT), dải tần `10–5000 Hz`, phân giải `0.1 mm/s` / `0.1 m/s²` / `0.1 °C`, chu kỳ cập nhật nội bộ `~1118 ms`, có deadband ở biên độ thấp.
-  - **Vị trí hiện tại:** Vẫn đang lắp tại **hộp đầu nối điện / vỏ bảo vệ** (chưa dời sang thân chịu lực gần ổ bi).
+  - **Vị trí lắp đặt:** Đã dời từ hộp đầu nối điện (`car1_vs01_junction_box_v1`) sang **cổ trụ gang đúc gối ổ bi trung tâm (phía encoder / NDE)** bằng đế nam châm từ `2026-11-27T15:00:00` (`car1_vs01_nde_bearing_hub_v2`).
 - **Board điều khiển SmartCabin (`sn=2026010900100098`):** Gộp 2 cabin (`car 1`, `car 2`), đẩy delta qua `iot_core` (`~0.9–1.0 s`/mẫu khi chạy, tối đa `~4.7 s`, im lặng khi đứng yên). Khối lỗi biến tần `0x3000+` (`12288/12290`) hiện **chưa được `iot_core` publish** (`null`).
 
 ### 2.2 Số liệu định lượng 8 ngày thu thập thực tế (`2026-11-18` → `2026-11-25 16:47`)
@@ -50,10 +52,10 @@ Mục tiêu của dự án là nâng cấp hệ thống thu thập dữ liệu h
 | Nhiệt độ VS01 | `36.2 – 40.3 °C` (phân giải `0.1 °C`) | Không có cảm biến | Tín hiệu mượt, dùng tốt ngay cho theo dõi xu hướng nhiệt |
 
 ### 2.3 Phát hiện quan trọng cần team RnD xác minh sớm
-1. **Chênh lệch dòng điện ~1.8× giữa Car 1 và Car 2 trên cùng hành trình** (ví dụ `0->1`: `151` vs `80`; `1->8`: `220` vs `118`; `8->1`: `255` vs `160`), kèm đỉnh `423–502` (nếu đơn vị `0.1 A` thì lên tới `42–50 A > Imax 28 A` của MGX75):
-   - Cần xác nhận trên tủ biến tần: hệ số scale chính xác của thanh ghi `8481` (dòng điện) và `8482` (điện áp) ở từng cabin, xem hai cabin có khác biến tần/motor/tỷ lệ dòng hay đang có hiện tượng lệch đối trọng/ma sát.
+1. **Chênh lệch dòng điện ~1.8× giữa Car 1 và Car 2 trên cùng hành trình** (ví dụ `0->1`: `151` vs `80`; `1->8`: `220` vs `118`; `8->1`: `255` vs `160`), kèm đỉnh `423–502`:
+   - *(Cập nhật 2026-11-27)* Đã xác nhận từ nhãn máy: cả 2 cabin đều dùng **Fuji `FJ01-B` (`In = 37 A`)** nên mức đỉnh `42–50 A` (nếu scale `0.1 A`) là **hợp lý về mặt định mức** (không còn bị hiểu nhầm là vượt `Imax 28 A` của MGX75). Tuy nhiên vì 2 máy giống hệt nhau, vẫn **rất cần RnD kiểm tra lý do Car 1 ăn dòng cao gấp ~1.7–1.8× Car 2** (hệ số scale biến tần `8481`, cân bằng đối trọng hay ma sát cơ khí).
 2. **Độ lệch thời gian chuyến đều đặn `0.9–1.3 s` giữa Car 1 và Car 2** (Car 2 luôn lâu hơn trên mọi tuyến dù `speed_max` cùng `1506 mm/s`): khả năng do thông số gia tốc/giảm tốc hoặc thời gian bằng tầng khác nhau — xác nhận sự cần thiết của baseline riêng từng cabin.
-3. **Kế hoạch dời cảm biến `VS01`**: Dữ liệu rung hiện tại trên vỏ hộp đầu nối sẽ được gắn nhãn `mount_epoch = "junction_box_v1"` để không làm nhiễm baseline khi dời sang thân chịu lực máy kéo.
+3. **Kế hoạch dời cảm biến `VS01` (đã thực hiện 2026-11-27T15:00:00):** Dữ liệu cũ ở vỏ hộp đầu nối giữ nhãn `car1_vs01_junction_box_v1`; dữ liệu từ `2026-11-27T15:00:00` trở đi trên cổ trụ gang đúc gối ổ bi được tách sang `car1_vs01_nde_bearing_hub_v2`.
 
 ---
 

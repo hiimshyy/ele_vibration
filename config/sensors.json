@@ -1,5 +1,23 @@
 {
   "cars": [1, 2],
+  "machine": {
+    "manufacturer": "FUJI ML ELEVATOR SDN.BHD",
+    "model": "FJ01-B",
+    "type": "PM Gearless Traction Machine",
+    "cars_same_model": true,
+    "rated_power_kw": 15.9,
+    "rated_voltage_v": 380,
+    "rated_current_a": 37.0,
+    "rated_speed_m_s": 2.0,
+    "rated_rpm": 191,
+    "rated_freq_hz": 47.8,
+    "poles": 30,
+    "roping": "2:1",
+    "sheave_diameter_mm": 400,
+    "capacity_kg": 1150,
+    "weight_kg": 390,
+    "notes": "Xác nhận qua nhãn máy ngày 2026-11-27 (chờ bổ sung tài liệu chi tiết từ hãng). Tốc độ chạy thực tế ~1.506 m/s tương ứng trục quay 1X ~2.40 Hz, tần số điện từ 36/72 Hz."
+  },
   "sensor_mount_epochs": [
     {
       "epoch_id": "car1_vs01_junction_box_v1",
@@ -8,7 +26,16 @@
       "valid_from_local": "1970-01-01T00:00:00",
       "location": "Hộp đầu nối điện / vỏ bảo vệ máy kéo car 1",
       "axis_orientation": "chưa ghi",
-      "notes": "Vị trí lắp tạm ban đầu trên vỏ/hộp đầu nối; biên độ rung thấp (~0.2-0.3 mm/s), không dùng chung baseline sau khi dời lên thân chịu lực."
+      "notes": "Vị trí lắp tạm ban đầu trên vỏ/hộp đầu nối; biên độ rung bị cộng hưởng vỏ (~0.2-0.6 mm/s), không dùng chung baseline sau khi dời lên thân chịu lực."
+    },
+    {
+      "epoch_id": "car1_vs01_nde_bearing_hub_v2",
+      "car": 1,
+      "sensor_sn": "VS01",
+      "valid_from_local": "2026-11-27T15:00:00",
+      "location": "Cổ trụ gang đúc gối ổ bi trung tâm (phía encoder / NDE) máy kéo Fuji FJ01-B car 1",
+      "axis_orientation": "Y=axial (dọc trục quay), thân cảm biến hướng kính gần ngang (góc 3 giờ, chếch nhẹ ~10°), trục còn lại hướng kính đứng",
+      "notes": "Gắn bằng đế nam châm trực tiếp lên cổ trụ gang đúc giữa 2 gân tăng cứng; tách sạch 2 chuyến tháo lắp tay lúc 14:58-14:59."
     }
   ],
   "baseline": {

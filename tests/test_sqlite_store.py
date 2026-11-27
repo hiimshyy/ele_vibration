@@ -138,6 +138,27 @@ class TestSqliteStoreAndService(unittest.TestCase):
                 self.assertEqual(len(found), 1)
                 self.assertEqual(found[0]["sensor_epoch_id"], "car1_v1")
 
+                # Thêm mốc lắp đặt mới sau khi đã ingest -> phải tự động gán lại đúng epoch cho phiên sau mốc
+                epochs_v2 = [
+                    *epochs,
+                    SensorMountEpoch(
+                        epoch_id="car1_v2",
+                        car=1,
+                        sensor_sn="VS01",
+                        valid_from_local="2026-11-20T10:03:00",
+                        location="Cổ trụ gối ổ bi",
+                    ),
+                ]
+                store.ingest_sessions_dir(sessions_dir, epochs=epochs_v2)
+                self.assertEqual(
+                    store.get_trips_by_run_number(1, 515001)[0]["sensor_epoch_id"],
+                    "car1_v1",
+                )
+                self.assertEqual(
+                    store.get_trips_by_run_number(1, 515002)[0]["sensor_epoch_id"],
+                    "car1_v2",
+                )
+
     def test_service_and_cli_json_outputs(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

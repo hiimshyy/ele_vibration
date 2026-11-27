@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from elevator_pdm.collector.session_logger import TrafficFlag
-from elevator_pdm.features.extractor import extract_from_file
+from elevator_pdm.features.extractor import extract_from_file, resolve_mount_epoch
 from elevator_pdm.features.schema import (
     AnomalyEvent,
     DailyHealth,
@@ -166,6 +166,30 @@ class SqliteStore:
         )
         return [dict(r) for r in cur.fetchall()]
 
+    def reconcile_mount_epochs(self, epochs: Sequence[SensorMountEpoch]) -> int:
+        """Cập nhật lại `sensor_epoch_id` cho các phiên đã ingest khi `config/sensors.json` thêm mốc mới."""
+        if not epochs:
+            return 0
+        cars = sorted({ep.car for ep in epochs})
+        placeholders = ",".join("?" for _ in cars)
+        cur = self.conn.execute(
+            f"SELECT session_key, car, start_local, sensor_epoch_id "
+            f"FROM trip_features WHERE car IN ({placeholders})",
+            cars,
+        )
+        updates: list[tuple[Optional[str], str]] = []
+        for row in cur.fetchall():
+            expected = resolve_mount_epoch(int(row["car"]), row["start_local"], epochs)
+            if expected != row["sensor_epoch_id"]:
+                updates.append((expected, str(row["session_key"])))
+        if updates:
+            with self.conn:
+                self.conn.executemany(
+                    "UPDATE trip_features SET sensor_epoch_id = ? WHERE session_key = ?",
+                    updates,
+                )
+        return len(updates)
+
     # ---- Ingest tăng dần ----
 
     def existing_session_keys(self) -> set[str]:
@@ -194,6 +218,7 @@ class SqliteStore:
         started = time.monotonic()
         root = Path(sessions_dir)
         self.sync_mount_epochs(epochs)
+        self.reconcile_mount_epochs(epochs)
         known = self.existing_session_keys()
 
         scanned = 0

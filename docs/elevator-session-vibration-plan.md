@@ -253,7 +253,7 @@ Mỗi lần chuyển cảm biến, thêm một dòng. Phân tích baseline phả
 | Từ (giờ local) | Vị trí | Cách gắn | Trục X / Y / Z hướng về | Ghi chú |
 |---|---|---|---|---|
 | (trước 2026-11-18) | Hộp đầu nối điện / vỏ bảo vệ máy kéo car 1 | (chưa ghi) | (chưa ghi) | Đo vỏ/hộp, không dùng làm baseline. Nhiệt độ đọc ~39.3 °C |
-| (điền khi chuyển) | | | | |
+| 2026-11-27T15:00:00 | Cổ trụ gang đúc gối ổ bi trung tâm (phía encoder / NDE) máy kéo Fuji FJ01-B car 1 | Đế nam châm | `Y` = dọc trục quay (Axial); thân cảm biến hướng kính gần ngang (góc 3 giờ, chếch nhẹ ~10°); trục còn lại hướng kính đứng | Mốc `car1_vs01_nde_bearing_hub_v2`; tách sạch 2 chuyến thao tác tay lúc `14:58-14:59`. Nhiệt thực trên thân đúc ~41.6–41.8 °C |
 
 Hướng trục ghi theo máy: hướng kính đứng (theo lực cáp), hướng kính ngang, hay dọc trục.
 

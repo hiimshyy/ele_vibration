@@ -1,4 +1,4 @@
-﻿# Đánh giá cảm biến ES-VS-01 cho bài toán PdM máy kéo thang máy
+# Đánh giá cảm biến ES-VS-01 cho bài toán PdM máy kéo thang máy
 
 > Nguồn: `docs/ES-VS-01 Product Manual.pdf` (Vibration Motion Sensor ES-VS-01, RS485 Modbus RTU).
 > Trích xuất bằng `tools/extract_pdf_text.py`. Cập nhật: 2026-09-21.
@@ -8,11 +8,9 @@
 
 ## 1. Kết luận
 
-> **Cập nhật 2026-11-18:** đã xác nhận máy kéo là **gearless**: Montanari **MGX75** (PMSM 24 cực, puly 320 mm, ổ bi kín bôi trơn trọn đời; xem `MGX75_MANUAL.md`). Tốc độ cabin đo được (1506 mm/s) chỉ khớp bản **180 rpm với treo cáp 2:1**: 180 rpm × π × 0.32 m = 3.016 m/s cáp = 2 × 1.508 m/s cabin. Cần xác nhận trên nhãn máy.
+> **Cập nhật 2026-11-27 (xác nhận từ ảnh nhãn máy thật):** Cả 2 cabin thực tế dùng máy kéo gearless **FUJI ML ELEVATOR SDN.BHD — `FJ01-B`** (`15.9 kW`, `380 V`, `In = 37 A`, **30 cực**, puly **Ø400 mm**, treo **2:1**, `191 rpm` @ `2.0 m/s`, khối lượng **390 kg**), không phải Montanari MGX75. Ở tốc độ chạy thực tế `1.506 m/s`, trục quay **`1X ≈ 2.40 Hz`** (~144 rpm) và tần số điện từ stator vẫn là **36 / 72 Hz**. Cảm biến `VS01` đã được dời từ hộp đầu nối sang **cổ trụ gang đúc gối ổ bi trung tâm (phía encoder / NDE)** bằng đế nam châm từ `2026-11-27T15:00:00` (`car1_vs01_nde_bearing_hub_v2`).
 >
-> Hệ quả: ví dụ gearless ở §4.1bis (puly 0.8 Hz, lỗi bạc đạn ~5 Hz) **không khớp máy này**. Với trục **1X = 3.0 Hz**, tần số lỗi điển hình là BPFO ≈ 10–19 Hz và BPFI ≈ 14–29 Hz (ước lượng theo số bi thường gặp, chưa có mã ổ bi). Các tần số này **nằm ngay trên ngưỡng cắt 10 Hz**, và hài bậc 2–3 nằm trong dải. Rung điện từ ở 36/72 Hz cũng nằm trong dải. Vì vậy kết luận "gearless thì ES-VS-01 gần như chỉ còn là cảm biến nhiệt" có thể quá bi quan với máy này, nhưng vẫn là vùng sát biên: năng lượng ở tần số cơ bản rất nhỏ khi trục quay 3 Hz, nên đừng kỳ vọng phát hiện sớm. Muốn đánh giá lại cần **mã ổ bi** (hỏi Montanari). Accelerometer thô cho Mức 2 vẫn nên chọn hướng tần số thấp (ADXL355, §6).
->
-> VS01 đang gắn trên hộp đầu nối điện / vỏ bảo vệ và sẽ được chuyển vị trí (nhật ký vị trí: `elevator-session-vibration-plan.md` §8.1).
+> **Cập nhật 2026-11-18:** đã xác nhận máy kéo là **gearless** *(lúc đó tạm đối chiếu theo tài liệu Montanari MGX75)*. Với trục quay thấp (`2.4–3.0 Hz`), các tần số lỗi ổ bi ước tính (`BPFO/BPFI`) nằm ngay vùng sát ngưỡng cắt 10 Hz và hài bậc 2–3 nằm trong dải, rung điện từ ở 36/72 Hz cũng nằm trong dải — nhưng năng lượng ở tần số thấp trên thân gang nặng 390 kg rất nhỏ nên ES-VS-01 vẫn chỉ phù hợp làm kênh phụ (nhiệt độ + rung tổng ISO/trend), còn Mức 2 vẫn nên bổ sung accelerometer thô tần số thấp (ADXL355, §6). Nhật ký vị trí xem `elevator-session-vibration-plan.md` §8.1.
 
 **ES-VS-01 là vibration transmitter (cảm biến xuất giá trị tổng hợp), không phải accelerometer thô.** Nó **không thể** làm cảm biến chính cho phát hiện sớm hỏng bạc đạn, và **không thể** hỗ trợ trip segmentation. Vai trò là **kênh phụ** — phương án **(b)** trong Task 0.6 hạng mục 2b. Cần bổ sung một accelerometer thô làm kênh chính.
 
