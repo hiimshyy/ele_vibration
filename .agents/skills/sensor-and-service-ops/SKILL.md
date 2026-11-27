@@ -57,3 +57,16 @@ journalctl -u elevator-logger -f
 # Khởi động lại sau khi cập nhật code (gửi SIGTERM -> logger tự flush phiên đang mở trước khi thoát)
 sudo systemctl restart elevator-logger
 ```
+
+## 4. Quản lý Systemd Timer cho PdM Analyzer (`deploy/elevator-pdm.service` + `.timer`)
+Chạy `elevator-pdm run` định kỳ mỗi 3 phút ở mức ưu tiên thấp (`Nice=10`, `IOSchedulingClass=idle`, `MemoryMax=256M`), sử dụng khóa `data/.pdm.lock` nên không xung đột với lệnh CLI chạy tay:
+
+```bash
+sudo cp /home/orangepi/vibration/deploy/elevator-pdm.service /home/orangepi/vibration/deploy/elevator-pdm.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now elevator-pdm.timer
+
+# Kiểm tra lịch chạy & log lần chạy gần nhất
+systemctl list-timers elevator-pdm.timer
+journalctl -u elevator-pdm.service -n 20
+```

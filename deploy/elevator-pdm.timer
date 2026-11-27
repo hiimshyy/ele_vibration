@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Elevator PdM analyzer every 3 minutes
+Documentation=file:///home/orangepi/vibration/docs/pdm-roadmap.md
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=3min
+AccuracySec=30s
+Persistent=true
+Unit=elevator-pdm.service
+
+[Install]
+WantedBy=timers.target

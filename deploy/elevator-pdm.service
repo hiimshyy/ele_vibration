@@ -1,0 +1,23 @@
+[Unit]
+Description=Elevator PdM incremental ingest & anomaly analyzer
+Documentation=file:///home/orangepi/vibration/docs/pdm-roadmap.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=orangepi
+Group=orangepi
+WorkingDirectory=/home/orangepi/vibration
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/orangepi/vibration/.venv/bin/elevator-pdm run --sessions-dir /home/orangepi/vibration/data/sessions --db /home/orangepi/vibration/data/pdm.db --config /home/orangepi/vibration/config/sensors.json
+
+# Ưu tiên thấp để tuyệt đối không ảnh hưởng tới elevator-logger và iot_core
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/orangepi/vibration/data

@@ -11,7 +11,13 @@ from typing import Any, Optional, Sequence
 
 from elevator_pdm.collector.session_logger import TrafficFlag
 from elevator_pdm.features.extractor import extract_from_file
-from elevator_pdm.features.schema import IngestResult, SensorMountEpoch, TripFeature
+from elevator_pdm.features.schema import (
+    AnomalyEvent,
+    DailyHealth,
+    IngestResult,
+    SensorMountEpoch,
+    TripFeature,
+)
 from elevator_pdm.store.migrations import apply_migrations
 
 TRIP_INSERT_SQL = """
@@ -170,7 +176,7 @@ class SqliteStore:
         """Ghi theo lô các `TripFeature` (bỏ qua nếu trùng `session_key`)."""
         if not features:
             return 0
-        now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         rows = [_trip_to_row(tf, now_utc) for tf in features]
         before = self.conn.total_changes
         with self.conn:
@@ -250,11 +256,234 @@ class SqliteStore:
             errors=errors,
         )
 
-    # ---- Truy vấn cho Service / API ----
+    # ---- Truy vấn & ghi bảng Baseline / Anomalies / DailyHealth (Phase 2) ----
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                (key, value),
+            )
 
     def get_meta(self) -> dict[str, str]:
         cur = self.conn.execute("SELECT key, value FROM schema_meta")
         return {row["key"]: row["value"] for row in cur.fetchall()}
+
+    def list_all_trips(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM trip_features ORDER BY start_ms ASC, session_key ASC"
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def replace_baselines(self, stats: Sequence[Any]) -> int:
+        sql = """
+        INSERT INTO baselines (
+            baseline_key, channel, car, regime_key, sensor_epoch_id,
+            metric_name, sample_count, median, mad, p95, p99, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                b.baseline_key,
+                b.channel,
+                b.car,
+                b.regime_key,
+                b.sensor_epoch_id,
+                b.metric_name,
+                b.sample_count,
+                b.median,
+                b.mad,
+                b.p95,
+                b.p99,
+                b.updated_at,
+            )
+            for b in stats
+        ]
+        with self.conn:
+            self.conn.execute("DELETE FROM baselines")
+            if rows:
+                self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def count_baselines(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM baselines").fetchone()[0])
+
+    def clear_anomalies(self, only_daily: bool = False) -> None:
+        with self.conn:
+            if only_daily:
+                self.conn.execute("DELETE FROM anomalies WHERE session_key IS NULL")
+            else:
+                self.conn.execute("DELETE FROM anomalies")
+
+    def delete_anomalies_for_sessions(self, session_keys: set[str]) -> None:
+        if not session_keys:
+            return
+        with self.conn:
+            self.conn.executemany(
+                "DELETE FROM anomalies WHERE session_key = ?",
+                [(k,) for k in session_keys],
+            )
+
+    def insert_anomalies(self, events: Sequence[AnomalyEvent]) -> int:
+        if not events:
+            return 0
+        sql = """
+        INSERT INTO anomalies (
+            session_key, car, detected_at, detector_name, channel,
+            severity, score, metric_name, observed_value, expected_value,
+            message, context_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                e.session_key,
+                e.car,
+                e.detected_at,
+                e.detector_name,
+                e.channel,
+                e.severity,
+                e.score,
+                e.metric_name,
+                e.observed_value,
+                e.expected_value,
+                e.message,
+                json.dumps(e.context, ensure_ascii=False),
+            )
+            for e in events
+        ]
+        with self.conn:
+            self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def load_trip_anomaly_events(self) -> list[AnomalyEvent]:
+        cur = self.conn.execute(
+            "SELECT * FROM anomalies WHERE session_key IS NOT NULL ORDER BY detected_at ASC, id ASC"
+        )
+        out: list[AnomalyEvent] = []
+        for r in cur.fetchall():
+            try:
+                ctx = json.loads(r["context_json"] or "{}")
+            except json.JSONDecodeError:
+                ctx = {}
+            out.append(
+                AnomalyEvent(
+                    session_key=r["session_key"],
+                    car=int(r["car"]),
+                    detected_at=str(r["detected_at"]),
+                    detector_name=str(r["detector_name"]),
+                    channel=str(r["channel"]),
+                    severity=str(r["severity"]),
+                    score=float(r["score"]),
+                    metric_name=str(r["metric_name"]),
+                    observed_value=r["observed_value"],
+                    expected_value=r["expected_value"],
+                    message=str(r["message"]),
+                    context=ctx,
+                )
+            )
+        return out
+
+    def replace_daily_health(self, records: Sequence[DailyHealth]) -> int:
+        sql = """
+        INSERT INTO daily_health (
+            day_car_key, day_local, car, total_trips, clean_trips,
+            maintenance_trips, fault_trips, anomaly_warn_count, anomaly_crit_count,
+            health_score, temp_mean, current_drift_z, duration_drift_z, vib_drift_z,
+            summary_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                d.day_car_key,
+                d.day_local,
+                d.car,
+                d.total_trips,
+                d.clean_trips,
+                d.maintenance_trips,
+                d.fault_trips,
+                d.anomaly_warn_count,
+                d.anomaly_crit_count,
+                d.health_score,
+                d.temp_mean,
+                d.current_drift_z,
+                d.duration_drift_z,
+                d.vib_drift_z,
+                json.dumps(d.summary, ensure_ascii=False),
+            )
+            for d in records
+        ]
+        with self.conn:
+            self.conn.execute("DELETE FROM daily_health")
+            if rows:
+                self.conn.executemany(sql, rows)
+        return len(rows)
+
+    def get_anomaly_summary(self) -> dict[str, int]:
+        cur = self.conn.execute(
+            "SELECT severity, COUNT(*) AS n FROM anomalies GROUP BY severity"
+        )
+        counts = {"INFO": 0, "WARNING": 0, "CRITICAL": 0}
+        for r in cur.fetchall():
+            counts[str(r["severity"])] = int(r["n"])
+        return counts
+
+    # ---- Vòng phản hồi bảo trì (anomaly_feedback) ----
+
+    def add_feedback(
+        self,
+        anomaly_id: int,
+        label: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        valid = ("true_positive", "false_positive", "maintenance", "ignored")
+        if label not in valid:
+            raise ValueError(f"Nhãn phản hồi không hợp lệ: {label} (chấp nhận {valid})")
+        exists = self.conn.execute(
+            "SELECT id FROM anomalies WHERE id = ?", (anomaly_id,)
+        ).fetchone()
+        if exists is None:
+            raise KeyError(f"Không tìm thấy cảnh báo id={anomaly_id}")
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO anomaly_feedback (anomaly_id, label, note, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (anomaly_id, label, note, now_utc),
+            )
+            fid = int(cur.lastrowid)
+        return {
+            "id": fid,
+            "anomaly_id": anomaly_id,
+            "label": label,
+            "note": note,
+            "created_at": now_utc,
+        }
+
+    def list_feedback(
+        self,
+        anomaly_id: Optional[int] = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if anomaly_id is not None:
+            cur = self.conn.execute(
+                "SELECT * FROM anomaly_feedback WHERE anomaly_id = ? ORDER BY id DESC LIMIT ?",
+                (anomaly_id, limit),
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM anomaly_feedback ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(r) for r in cur.fetchall()]
+
+    def get_feedback_summary(self) -> dict[str, int]:
+        cur = self.conn.execute(
+            "SELECT label, COUNT(*) AS n FROM anomaly_feedback GROUP BY label"
+        )
+        out = {"true_positive": 0, "false_positive": 0, "maintenance": 0, "ignored": 0}
+        for r in cur.fetchall():
+            out[str(r["label"])] = int(r["n"])
+        return out
 
     def get_car_overview(self) -> list[dict[str, Any]]:
         sql = """
@@ -351,7 +580,11 @@ class SqliteStore:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
         sql = f"""
-        SELECT a.*
+        SELECT a.*,
+               (SELECT f.label FROM anomaly_feedback f
+                WHERE f.anomaly_id = a.id ORDER BY f.id DESC LIMIT 1) AS feedback_label,
+               (SELECT f.note FROM anomaly_feedback f
+                WHERE f.anomaly_id = a.id ORDER BY f.id DESC LIMIT 1) AS feedback_note
         FROM anomalies a
         LEFT JOIN trip_features t ON t.session_key = a.session_key
         {where}

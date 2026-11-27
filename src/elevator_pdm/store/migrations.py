@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DDL_STATEMENTS = (
     """
@@ -128,6 +128,15 @@ DDL_STATEMENTS = (
         summary_json TEXT NOT NULL DEFAULT '{}'
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS anomaly_feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        anomaly_id INTEGER NOT NULL REFERENCES anomalies(id) ON DELETE CASCADE,
+        label TEXT NOT NULL CHECK (label IN ('true_positive', 'false_positive', 'maintenance', 'ignored')),
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
     # Các chỉ mục phục vụ truy vấn tuyến tầng, mốc cảm biến và join face_recog_app
     "CREATE INDEX IF NOT EXISTS idx_trip_car_run ON trip_features(car, run_number)",
     "CREATE INDEX IF NOT EXISTS idx_trip_car_route ON trip_features(car, direction, floor_from, floor_to)",
@@ -137,6 +146,7 @@ DDL_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_anomalies_car_time ON anomalies(car, detected_at)",
     "CREATE INDEX IF NOT EXISTS idx_anomalies_session ON anomalies(session_key)",
     "CREATE INDEX IF NOT EXISTS idx_daily_health_car_day ON daily_health(car, day_local)",
+    "CREATE INDEX IF NOT EXISTS idx_feedback_anomaly ON anomaly_feedback(anomaly_id)",
 )
 
 

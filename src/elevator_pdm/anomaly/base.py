@@ -1,0 +1,124 @@
+"""Interface mở (BaseDetector) và ngữ cảnh đánh giá dùng chung cho mọi detector."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Optional, Protocol
+
+from elevator_pdm.features.schema import AnomalyEvent
+
+
+def make_baseline_key(
+    channel: str,
+    car: int,
+    regime_key: str,
+    sensor_epoch_id: Optional[str],
+    metric_name: str,
+) -> str:
+    """Tạo khóa duy nhất cho một bản ghi baseline trong bảng `baselines`."""
+    epoch_part = sensor_epoch_id or "-"
+    return f"{channel}|car{car}|{regime_key}|{epoch_part}|{metric_name}"
+
+
+@dataclass(frozen=True)
+class BaselineStat:
+    """Thống kê nền bền vững (Median/MAD/p95/p99) cho một chỉ số trong một chế độ chạy."""
+
+    baseline_key: str
+    channel: str
+    car: int
+    regime_key: str
+    sensor_epoch_id: Optional[str]
+    metric_name: str
+    sample_count: int
+    median: float
+    mad: float
+    p95: Optional[float]
+    p99: Optional[float]
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DailyStats:
+    """Tập hợp dữ liệu của một cabin trong một ngày phục vụ đánh giá tầng xu hướng."""
+
+    day_local: str
+    car: int
+    trips: list[dict[str, Any]]
+    trip_anomalies: list[AnomalyEvent] = field(default_factory=list)
+
+
+@dataclass
+class EvaluationContext:
+    """Ngữ cảnh chia sẻ giữa các detector khi chấm điểm từng chuyến hoặc từng ngày."""
+
+    baselines: dict[str, BaselineStat]
+    config: dict[str, Any] = field(default_factory=dict)
+    min_route_samples: int = 20
+    min_span_samples: int = 5
+
+    @property
+    def thresholds(self) -> dict[str, float]:
+        raw = self.config.get("thresholds") or {}
+        return {k: float(v) for k, v in raw.items()}
+
+    def get_baseline(
+        self,
+        channel: str,
+        car: int,
+        regime_key: str,
+        metric_name: str,
+        sensor_epoch_id: Optional[str] = None,
+    ) -> Optional[BaselineStat]:
+        key = make_baseline_key(channel, car, regime_key, sensor_epoch_id, metric_name)
+        return self.baselines.get(key)
+
+    def lookup_controller_baseline(
+        self,
+        car: int,
+        direction: Optional[str],
+        floor_from: Optional[int],
+        floor_to: Optional[int],
+        floors_traveled: Optional[int],
+        metric_name: str,
+    ) -> Optional[BaselineStat]:
+        """Ưu tiên baseline tuyến chính xác (floor_from -> floor_to), fallback về span số tầng."""
+        if direction not in ("up", "down"):
+            return None
+        if floor_from is not None and floor_to is not None:
+            route_key = f"route:{direction}:{floor_from}->{floor_to}"
+            exact = self.get_baseline("controller", car, route_key, metric_name, None)
+            if exact is not None and exact.sample_count >= self.min_route_samples:
+                return exact
+        if floors_traveled is not None and floors_traveled >= 1:
+            span_key = f"span:{direction}:{floors_traveled}"
+            span = self.get_baseline("controller", car, span_key, metric_name, None)
+            if span is not None and span.sample_count >= self.min_span_samples:
+                return span
+        return None
+
+
+class BaseDetector(Protocol):
+    """Giao diện chuẩn cho detector (thống kê, quy tắc vật lý hoặc ML/scikit-learn)."""
+
+    name: str
+    channel: str
+
+    def evaluate_trip(
+        self,
+        trip: dict[str, Any],
+        ctx: EvaluationContext,
+    ) -> list[AnomalyEvent]:
+        """Đánh giá một chuyến chạy và trả về danh sách sự kiện bất thường (nếu có)."""
+        ...
+
+    def evaluate_daily(
+        self,
+        day_stats: DailyStats,
+        ctx: EvaluationContext,
+    ) -> list[AnomalyEvent]:
+        """Đánh giá tổng hợp theo ngày (mặc định có thể trả danh sách rỗng)."""
+        ...

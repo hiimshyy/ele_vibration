@@ -20,17 +20,24 @@ description: >-
 
 ## 2. Lệnh nhanh qua CLI `elevator-pdm`
 ```bash
-# Cập nhật các phiên mới vào data/pdm.db
-/home/orangepi/vibration/.venv/bin/elevator-pdm ingest
+# Chạy trọn gói ingest tăng dần + phân tích bất thường & sức khỏe ngày
+/home/orangepi/vibration/.venv/bin/elevator-pdm run
 
-# Tổng quan toàn hệ thống & từng cabin (hỗ trợ --json)
+# Tổng quan toàn hệ thống & health score mới nhất (hỗ trợ --json)
 /home/orangepi/vibration/.venv/bin/elevator-pdm status
 
-# Thống kê top tuyến tầng sạch (phục vụ kiểm tra baseline theo tuyến)
-/home/orangepi/vibration/.venv/bin/elevator-pdm routes --car 1 --limit 10
-/home/orangepi/vibration/.venv/bin/elevator-pdm routes --car 2 --limit 10
+# Xem điểm sức khỏe & xu hướng trôi từng ngày
+/home/orangepi/vibration/.venv/bin/elevator-pdm health --days 14
 
-# Xem chi tiết đặc trưng 1 phiên
+# Xem danh sách cảnh báo bất thường & gắn phản hồi kỹ thuật viên
+/home/orangepi/vibration/.venv/bin/elevator-pdm anomalies --min-severity WARNING --limit 25
+/home/orangepi/vibration/.venv/bin/elevator-pdm feedback <id> --label true_positive --note "..."
+
+# Khảo sát A/B Statistical MAD vs Isolation Forest ML
+/home/orangepi/vibration/.venv/bin/elevator-pdm benchmark-ml
+
+# Thống kê top tuyến tầng sạch & xem chi tiết 1 phiên
+/home/orangepi/vibration/.venv/bin/elevator-pdm routes --car 1 --limit 10
 /home/orangepi/vibration/.venv/bin/elevator-pdm trip car1/<tên_file>.json
 ```
 
