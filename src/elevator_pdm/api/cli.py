@@ -291,6 +291,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # Cho phép truyền --db và --config ở cả trước hoặc sau bất kỳ subcommand nào
+    # (dùng argparse.SUPPRESS ở subparser để không ghi đè giá trị đã truyền ở root).
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", default=argparse.SUPPRESS, help=f"Đường dẫn SQLite DB (mặc định {DEFAULT_DB})")
+    common.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help=f"Đường dẫn file cấu hình cảm biến (mặc định {DEFAULT_CONFIG})",
+    )
+
     ap = argparse.ArgumentParser(
         description="Quản lý SQLite Feature Store, phát hiện bất thường & vận hành PdM máy kéo"
     )
@@ -302,50 +312,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
-    p_ing = sub.add_parser("ingest", help="Nạp tăng dần các file JSON mới vào SQLite")
+    p_ing = sub.add_parser("ingest", parents=[common], help="Nạp tăng dần các file JSON mới vào SQLite")
     p_ing.add_argument("--sessions-dir", default=DEFAULT_SESSIONS)
     p_ing.add_argument("--json", action="store_true")
     p_ing.set_defaults(func=_cmd_ingest)
 
-    p_ana = sub.add_parser("analyze", help="Học baseline, phát hiện bất thường & tổng hợp daily_health")
+    p_ana = sub.add_parser("analyze", parents=[common], help="Học baseline, phát hiện bất thường & tổng hợp daily_health")
     p_ana.add_argument("--rebuild", action="store_true", help="Chấm lại toàn bộ lịch sử từ đầu")
     p_ana.add_argument("--with-ml", action="store_true", help="Bật thêm IsolationForestDetector (cần --extra ml)")
     p_ana.add_argument("--json", action="store_true")
     p_ana.set_defaults(func=_cmd_analyze)
 
-    p_run = sub.add_parser("run", help="Chạy trọn gói một chu kỳ: ingest + analyze")
+    p_run = sub.add_parser("run", parents=[common], help="Chạy trọn gói một chu kỳ: ingest + analyze")
     p_run.add_argument("--sessions-dir", default=DEFAULT_SESSIONS)
     p_run.add_argument("--rebuild", action="store_true")
     p_run.add_argument("--with-ml", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.set_defaults(func=_cmd_run)
 
-    p_bml = sub.add_parser("benchmark-ml", help="Khảo sát A/B StatisticalDetector vs Isolation Forest")
+    p_bml = sub.add_parser("benchmark-ml", parents=[common], help="Khảo sát A/B StatisticalDetector vs Isolation Forest")
     p_bml.add_argument("--contamination", type=float, default=0.01)
     p_bml.add_argument("--json", action="store_true")
     p_bml.set_defaults(func=_cmd_benchmark_ml)
 
-    p_st = sub.add_parser("status", help="Xem tổng quan trạng thái DB, health score và từng cabin")
+    p_st = sub.add_parser("status", parents=[common], help="Xem tổng quan trạng thái DB, health score và từng cabin")
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=_cmd_status)
 
-    p_hl = sub.add_parser("health", help="Xem điểm sức khỏe & xu hướng trôi theo ngày")
+    p_hl = sub.add_parser("health", parents=[common], help="Xem điểm sức khỏe & xu hướng trôi theo ngày")
     p_hl.add_argument("--car", type=int, default=None)
     p_hl.add_argument("--days", type=int, default=14)
     p_hl.add_argument("--json", action="store_true")
     p_hl.set_defaults(func=_cmd_health)
 
-    p_rt = sub.add_parser("routes", help="Thống kê các tuyến tầng phổ biến (phiên sạch)")
+    p_rt = sub.add_parser("routes", parents=[common], help="Thống kê các tuyến tầng phổ biến (phiên sạch)")
     p_rt.add_argument("--car", type=int, default=None)
     p_rt.add_argument("--limit", type=int, default=10)
     p_rt.add_argument("--json", action="store_true")
     p_rt.set_defaults(func=_cmd_routes)
 
-    p_tr = sub.add_parser("trip", help="Xem chi tiết đặc trưng JSON và cảnh báo của một phiên")
+    p_tr = sub.add_parser("trip", parents=[common], help="Xem chi tiết đặc trưng JSON và cảnh báo của một phiên")
     p_tr.add_argument("session_key")
     p_tr.set_defaults(func=_cmd_trip)
 
-    p_an = sub.add_parser("anomalies", help="Truy vấn danh sách cảnh báo bất thường")
+    p_an = sub.add_parser("anomalies", parents=[common], help="Truy vấn danh sách cảnh báo bất thường")
     p_an.add_argument("--car", type=int, default=None)
     p_an.add_argument("--since-ms", type=int, default=None)
     p_an.add_argument("--min-severity", choices=["INFO", "WARNING", "CRITICAL"], default=None)
@@ -353,7 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--json", action="store_true")
     p_an.set_defaults(func=_cmd_anomalies)
 
-    p_fb = sub.add_parser("feedback", help="Gắn nhãn phản hồi kỹ thuật viên cho một cảnh báo")
+    p_fb = sub.add_parser("feedback", parents=[common], help="Gắn nhãn phản hồi kỹ thuật viên cho một cảnh báo")
     p_fb.add_argument("anomaly_id", type=int, help="ID cảnh báo trong bảng anomalies")
     p_fb.add_argument(
         "--label",
@@ -364,7 +374,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fb.add_argument("--json", action="store_true")
     p_fb.set_defaults(func=_cmd_feedback)
 
-    p_ar = sub.add_parser("archive", help="Nén các file JSON phiên cũ (đã ingest) thành .tar.gz theo tháng")
+    p_ar = sub.add_parser("archive", parents=[common], help="Nén các file JSON phiên cũ (đã ingest) thành .tar.gz theo tháng")
     p_ar.add_argument("--before", required=True, help="Nén các file trước ngày này (YYYY-MM-DD)")
     p_ar.add_argument("--sessions-dir", default=DEFAULT_SESSIONS)
     p_ar.add_argument("--archive-dir", default=DEFAULT_ARCHIVES)
@@ -377,7 +387,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--json", action="store_true")
     p_ar.set_defaults(func=_cmd_archive)
 
-    p_sv = sub.add_parser("serve", help="Chạy Read-only HTTP JSON API cục bộ (tùy chọn cho tích hợp sau)")
+    p_sv = sub.add_parser("serve", parents=[common], help="Chạy Read-only HTTP JSON API cục bộ (tùy chọn cho tích hợp sau)")
     p_sv.add_argument("--host", default="127.0.0.1")
     p_sv.add_argument("--port", type=int, default=8765)
     p_sv.set_defaults(func=_cmd_serve)
