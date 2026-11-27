@@ -14,6 +14,7 @@ from elevator_pdm.anomaly.engine import AnomalyEngine
 from elevator_pdm.anomaly.ml_detector import IsolationForestDetector, benchmark_stats_vs_ml
 from elevator_pdm.anomaly.rules import RuleBasedDetector
 from elevator_pdm.anomaly.statistical import StatisticalDetector
+from elevator_pdm.api import cli
 from elevator_pdm.api.http_server import create_server
 from elevator_pdm.api.service import PdmService
 from elevator_pdm.collector.session_logger import TrafficFlag
@@ -283,6 +284,22 @@ class TestPhase3OpsAndML(unittest.TestCase):
                 report = benchmark_stats_vs_ml(store, contamination=0.02)
                 self.assertEqual(report["isolation_forest"]["models_trained"], 1)
                 self.assertGreaterEqual(report["comparison"]["both_flagged"], 1)
+
+    def test_cli_accepts_db_and_config_before_or_after_subcommand(self):
+        ap = cli.build_parser()
+        a1 = ap.parse_args(
+            ["--db", "/tmp/a.db", "--config", "/tmp/c.json", "run", "--sessions-dir", "/tmp/s"]
+        )
+        self.assertEqual(a1.db, "/tmp/a.db")
+        self.assertEqual(a1.config, "/tmp/c.json")
+        self.assertEqual(a1.sessions_dir, "/tmp/s")
+
+        a2 = ap.parse_args(
+            ["run", "--sessions-dir", "/tmp/s", "--db", "/tmp/b.db", "--config", "/tmp/d.json"]
+        )
+        self.assertEqual(a2.db, "/tmp/b.db")
+        self.assertEqual(a2.config, "/tmp/d.json")
+        self.assertEqual(a2.sessions_dir, "/tmp/s")
 
 
 if __name__ == "__main__":

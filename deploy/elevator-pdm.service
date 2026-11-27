@@ -9,7 +9,7 @@ User=orangepi
 Group=orangepi
 WorkingDirectory=/home/orangepi/vibration
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/home/orangepi/vibration/.venv/bin/elevator-pdm run --sessions-dir /home/orangepi/vibration/data/sessions --db /home/orangepi/vibration/data/pdm.db --config /home/orangepi/vibration/config/sensors.json
+ExecStart=/home/orangepi/vibration/.venv/bin/elevator-pdm --db /home/orangepi/vibration/data/pdm.db --config /home/orangepi/vibration/config/sensors.json run --sessions-dir /home/orangepi/vibration/data/sessions
 
 # Ưu tiên thấp để tuyệt đối không ảnh hưởng tới elevator-logger và iot_core
 Nice=10
