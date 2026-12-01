@@ -22,7 +22,7 @@ Hoặc qua `uv`:
 uv run python -m unittest discover -s tests -v
 ```
 
-Toàn bộ các test trong `tests/` (`test_elevator_session_logger.py`, `test_feature_extractor.py`, `test_sqlite_store.py`) phải báo `OK`.
+Toàn bộ 40 tests trong `tests/` (`test_elevator_session_logger.py`, `test_feature_extractor.py`, `test_sqlite_store.py`, `test_anomaly_engine.py`, `test_phase3_ops_and_ml.py`) phải báo `OK`.
 
 ## 2. Hai bộ Fixture Replay chuẩn trong `fixtures/`
 1. [`fixtures/conn_data_20261103.jsonl`](../../../fixtures/conn_data_20261103.jsonl):
@@ -42,4 +42,5 @@ Toàn bộ các test trong `tests/` (`test_elevator_session_logger.py`, `test_fe
 3. **Bộ đếm chuyến (`run_counter_delta`)**: Mọi phiên sau phiên đầu tiên trên cùng cabin trong một lần ghi liên tục phải có `run_counter_delta == 1`.
 4. **Thứ tự pha rung (`vibration[*]["phase"]`)**: Dãy con đơn điệu của `["pre", "start_window", "run", "stop_window", "post"]`, `t_ms` tăng dần, mẫu `phase == "run"` nằm trong `[start_ms, end_ms]`.
 5. **Tiêm thời gian (`now`, `mono`)**: Không dùng `time.sleep` trong unit test; truyền trực tiếp `now` và `mono`.
-6. **Feature Store idempotent**: `ingest_sessions_dir` chạy nhiều lần không sinh bản ghi trùng, bỏ qua `.tmp_*.json` và không crash khi gặp JSON hỏng.
+6. **Feature Store idempotent & đồng bộ epoch**: `ingest_sessions_dir` chạy nhiều lần không sinh bản ghi trùng, bỏ qua `.tmp_*.json`, không crash khi gặp JSON hỏng và `reconcile_mount_epochs` cập nhật đúng `sensor_epoch_id` khi bổ sung mốc mới.
+7. **Tách chuyến đảo chiều nhanh (*fast-reversal*) & hiệu chuẩn dòng giờ cao điểm**: Trong pha `CLOSING`, đảo chiều hoặc tăng `run_number` trong `< POST_ROLL_S` phải tách thành 2 phiên riêng; dòng giờ cao điểm sát `p99` hoặc dưới ngưỡng định mức không được sinh `WARNING`/`CRITICAL` giả.

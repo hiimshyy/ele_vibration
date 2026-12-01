@@ -1,34 +1,35 @@
 # Kiến trúc & Kế hoạch Phát triển Hệ thống Predictive Maintenance (PdM) Máy kéo Thang máy
 
-> **Phiên bản:** 0.1 (Bản thảo bàn giao chốt với team RnD)  
-> **Ngày lập:** 2026-11-25  
+> **Phiên bản:** 1.0 (Living Document — Hiện trạng Pilot 14 ngày & Lộ trình Phase 4)  
+> **Ngày cập nhật:** 2026-12-01 *(bản thảo v0.1 ban đầu: 2026-11-25)*  
 > **Phạm vi:** Dự án `vibration` trên Orange Pi (`aarch64`, 8 cores, 3.8 GiB RAM, ~1.4 GiB khả dụng, 33 GiB ổ đĩa trống)  
-> **Tài liệu liên quan:** `elevator-session-vibration-plan.md`, `es-vs-01-assessment.md`, `Address_Elevator.md`, `MGX75_MANUAL.md`
+> **Tài liệu liên quan:** `elevator-session-vibration-plan.md`, `es-vs-01-assessment.md`, `Address_Elevator.md`, `MGX75_MANUAL.md` *(tham chiếu lịch sử — máy kéo thực tế là Fuji `FJ01-B`)*  
+> **Ảnh báo cáo Pilot trực quan:** [`docs/report_images/01_architecture_pilot_overview.png`](report_images/01_architecture_pilot_overview.png), [`02_operational_dashboard_14d.png`](report_images/02_operational_dashboard_14d.png), [`03_sensor_optimization_feedback_loop.png`](report_images/03_sensor_optimization_feedback_loop.png) *(tự cập nhật bằng `.venv/bin/python scripts/generate_report_images.py`)*
 
 ---
 
-## 1. Mục tiêu & Tóm tắt 9 Quyết định Kiến trúc đã chốt
+## 1. Mục tiêu & Tóm tắt 9 Quyết định Kiến trúc đã triển khai
 
 Mục tiêu của dự án là nâng cấp hệ thống thu thập dữ liệu hiện tại (`elevator-logger`) thành **module phát hiện bất thường và theo dõi sức khỏe máy kéo thang máy (Predictive Maintenance)** dựa trên 3 nguồn tín hiệu sẵn có: **cảm biến rung/nhiệt ES-VS-01**, **dữ liệu di chuyển**, và **trạng thái board điều khiển SmartCabin**.
 
-| # | Hạng mục thiết kế | Quyết định đã thống nhất |
+| # | Hạng mục thiết kế | Quyết định & Trạng thái hiện thực |
 |---|---|---|
-| 1 | **Mô hình vận hành** | Tách tiến trình độc lập khỏi `elevator-logger`; quét tăng dần mỗi **1–5 phút** (phát hiện bất thường theo chuyến) kết hợp tổng hợp **xu hướng theo ngày**. Không làm gián đoạn luồng thu thập sống. |
-| 2 | **Nơi chạy & Thư viện** | Chạy trực tiếp trên Orange Pi. Lớp thu thập (`collector`) giữ **thuần Python stdlib**; lớp phân tích PdM dùng **`sqlite3` + `numpy`/`scipy`**, thiết kế interface detector mở để khảo sát và bổ sung `scikit-learn` (Isolation Forest / LOF) nếu cần. |
-| 3 | **Đầu ra & Tích hợp** | Lưu trung tâm tại **SQLite (`data/pdm.db`)** + cung cấp tầng Service/DTO JSON tối giản để tích hợp vào hệ thống/dashboard sẵn có (không dựng UI web riêng trong giai đoạn đầu). |
-| 4 | **Cấu trúc thư mục** | Chuẩn hóa toàn bộ sang **`src/elevator_pdm/`** (`collector`, `features`, `store`, `anomaly`, `api`) + `tests/` + `docs/`, giữ tương thích ngược 100% lệnh CLI (`elevator-logger`, `es-vs-01`, `es-vs-01-ws`) và `deploy/elevator-logger.service`. |
-| 5 | **Baseline & Mốc cảm biến** | Tách độc lập **Baseline Controller** và **Baseline Cảm biến theo `mount_epoch`** (khai báo qua file config). Tự động loại bỏ các phiên `MAINTENANCE`, `FIRE`, `FAULT`, `incomplete` khỏi tập học chuẩn. |
-| 6 | **Giao thức tích hợp ngoài** | **Chờ chốt với team RnD** (CLI JSON / Read-only HTTP JSON API / Webhook). Thiết kế tầng Service + DTO trung lập để lắp adapter sau mà không sửa lõi phân tích. |
-| 7 | **Phạm vi nguồn dữ liệu** | Giai đoạn 1 tự chủ hoàn toàn trên dữ liệu project `vibration`. Giữ sẵn khóa `(car, run_number)` trong SQLite để dễ join với `face_recog_app` (`db/traffic.db`) về tải/lưu lượng hành khách sau này. |
-| 8 | **Lưu trữ dài hạn** | Giữ nguyên cấu trúc phẳng `data/sessions/car<N>/` và toàn bộ dữ liệu cũ; bổ sung **ghi atomic** (temp file + `os.replace`) ở `collector`; mọi truy vấn phân tích chạy trên `data/pdm.db`; hỗ trợ nén archive theo tháng về sau. |
-| 9 | **Bước triển khai đầu tiên** | Hoàn thiện tài liệu kiến trúc & kế hoạch này để rà soát, thống nhất cùng team RnD trước khi tái cấu trúc và viết code. |
+| 1 | **Mô hình vận hành** | Tách tiến trình độc lập khỏi `elevator-logger`; **đã triển khai** `deploy/elevator-pdm.timer` quét tăng dần mỗi **3 phút** (`Nice=10`, `MemoryMax=256M`, khóa `data/.pdm.lock`) kết hợp tổng hợp **xu hướng & Health Score theo ngày**. |
+| 2 | **Nơi chạy & Thư viện** | Chạy trực tiếp trên Orange Pi. Lớp `collector` & `hardware` giữ **thuần Python stdlib** (`dependencies = []`); lớp phân tích hỗ trợ optional `[pdm]` (`numpy`/`scipy`) và `[ml]` (`scikit-learn` Isolation Forest). |
+| 3 | **Đầu ra & Tích hợp** | Lưu trung tâm tại **SQLite (`data/pdm.db`, WAL mode, schema v2)** + cung cấp sẵn `PdmService` DTO JSON, CLI `elevator-pdm` và Read-only HTTP JSON API (`elevator-pdm serve`). |
+| 4 | **Cấu trúc thư mục** | **Đã chuẩn hóa hoàn chỉnh** sang `src/elevator_pdm/` (`collector`, `hardware`, `features`, `store`, `anomaly`, `api`) + `scripts/` + `tests/` (40 tests) + `docs/`, bảo toàn 100% lệnh CLI cũ và `elevator-logger.service`. |
+| 5 | **Baseline & Mốc cảm biến** | Tách độc lập **Baseline Controller** và **Baseline Cảm biến theo `sensor_epoch_id`** (`config/sensors.json`), hỗ trợ tự động đối chiếu lại epoch (`reconcile_mount_epochs`). Tự loại `MAINTENANCE`, `FIRE`, `FAULT`, `OVERLOAD`, `REGISTER_GAP`, `incomplete` khỏi tập học chuẩn. |
+| 6 | **Giao thức tích hợp ngoài** | Đã dựng sẵn **Phương án A** (CLI JSON / SQLite read-only) và **Phương án B** (Read-only HTTP JSON API); chờ team RnD chốt phương án nối vào dashboard/hệ thống chung. |
+| 7 | **Phạm vi nguồn dữ liệu** | Tự chủ hoàn toàn trên dữ liệu project `vibration`. Giữ sẵn index `(car, run_number)` và cột `passenger_count_ext` trong SQLite để join với `face_recog_app` (`db/traffic.db`) ở Phase 4. |
+| 8 | **Lưu trữ dài hạn** | Giữ nguyên cấu trúc phẳng `data/sessions/car<N>/`; đã bổ sung **ghi atomic** (`.tmp_*.json` + `fsync` + `os.replace`) và lệnh nén lưu trữ theo mốc thời gian (`elevator-pdm archive`, mặc định dry-run). |
+| 9 | **Vòng lặp kiểm chứng & Báo cáo** | Đã triển khai `elevator-pdm feedback` (bảng `anomaly_feedback`) và script xuất bộ 3 ảnh báo cáo Pilot (`scripts/generate_report_images.py`). Ưu tiên ngay: vận hành **Maintenance Feedback Loop** với đội bảo trì. |
 
 ---
 
-## 2. Hiện trạng Thiết bị & Kiểm toán Dữ liệu Thực tế (18/11 – 25/11/2026)
+## 2. Hiện trạng Thiết bị & Kiểm toán Dữ liệu Thực tế (18/11 – 01/12/2026)
 
 ### 2.1 Bối cảnh phần cứng
-- **Máy kéo (cập nhật 2026-11-27 từ ảnh nhãn máy thực tế):** **FUJI ML ELEVATOR SDN.BHD — `FJ01-B`** (PM Gearless, Made in Malaysia, `2022.04`, dùng chung cho cả Car 1 & Car 2 — *đính chính thông tin cũ tưởng là Montanari MGX75*):
+- **Máy kéo (xác nhận 2026-11-27 từ ảnh nhãn máy thực tế):** **FUJI ML ELEVATOR SDN.BHD — `FJ01-B`** (PM Gearless, Made in Malaysia, `2022.04`, dùng chung cho cả Car 1 & Car 2 — *đính chính thông tin cũ tưởng là Montanari MGX75*):
   - Thông số nhãn: `15.9 kW`, `380 V`, **`In = 37 A`**, `795 N·m`, `30 cực`, `47.8 Hz`, `191 rpm`, puly `Ø400 mm`, cáp `6×Ø10 mm`, treo `2:1`, tải `1150 kg`, tốc độ định mức `2.0 m/s`, khối lượng `390 kg`, quán tính `12 kg·m²`.
   - Ở tốc độ khai thác thực tế `~1.506 m/s`: trục puly quay **`1X ≈ 2.40 Hz`** (~144 rpm), tần số điện từ stator (15 đôi cực) là **`36 Hz`** (hài `72 Hz`). *(Chờ bổ sung tài liệu kỹ thuật chi tiết của Fuji `FJ01-B`.)*
 - **Cảm biến rung ES-VS-01 (`VS01`, slave 3, gắn Car 1):**
@@ -36,20 +37,22 @@ Mục tiêu của dự án là nâng cấp hệ thống thu thập dữ liệu h
   - **Vị trí lắp đặt:** Đã dời từ hộp đầu nối điện (`car1_vs01_junction_box_v1`) sang **cổ trụ gang đúc gối ổ bi trung tâm (phía encoder / NDE)** bằng đế nam châm từ `2026-11-27T15:00:00` (`car1_vs01_nde_bearing_hub_v2`).
 - **Board điều khiển SmartCabin (`sn=2026010900100098`):** Gộp 2 cabin (`car 1`, `car 2`), đẩy delta qua `iot_core` (`~0.9–1.0 s`/mẫu khi chạy, tối đa `~4.7 s`, im lặng khi đứng yên). Khối lỗi biến tần `0x3000+` (`12288/12290`) hiện **chưa được `iot_core` publish** (`null`).
 
-### 2.2 Số liệu định lượng 8 ngày thu thập thực tế (`2026-11-18` → `2026-11-25 16:47`)
+### 2.2 Số liệu định lượng 14 ngày vận hành thực tế (`2026-11-18` → `2026-12-01`)
 
 | Chỉ số | Car 1 (có VS01) | Car 2 (chỉ controller) | Ghi chú kỹ thuật |
 |---|---|---|---|
-| Tổng số phiên đã ghi | `4.352` | `3.279` | Ngày làm việc cao điểm: `700–858` chuyến/ngày/cabin (~`250k–300k` chuyến/năm/cabin) |
-| Phiên sạch (đủ chuẩn học baseline) | `4.006` | `3.239` | Đã loại `incomplete`, `MAINTENANCE`, `FAULT`, `FIRE` |
-| Phiên `MAINTENANCE` (bảo trì thật) | `345` (`21/11–24/11`) | `37` (`18/11–23/11`) | Bắt buộc lọc khỏi tập baseline |
-| Phiên `FAULT` / `FIRE` | `0` FAULT / `1` FIRE (`22/11`) | `1` FAULT (`18/11`) / `1` FIRE (`22/11`) | `22/11 08:50–08:56` là diễn tập/thử chế độ cháy cả 2 cabin |
-| Dòng điện sạch chiều **Lên (`up`)** (`8481` raw) | p50=`185`, p95=`231`, p99=`244`, max=`423` | p50=`109`, p95=`163`, p99=`258`, max=`396` | Cả 2 cabin đều ăn dòng chiều xuống cao hơn chiều lên (cabin nhẹ kéo ngược đối trọng) |
-| Dòng điện sạch chiều **Xuống (`down`)** (`8481` raw) | p50=`233`, p95=`279`, p99=`295`, max=`449` | p50=`142`, p95=`180`, p99=`212`, max=`502` | **Car 1 cao gấp ~1.7–1.8× Car 2 trên cùng tuyến tầng** (cần RnD kiểm tra!) |
-| Tuyến mẫu `1 -> 8` (`up`) | `curr_med=220` (p95=`243`), `dur_med=26.5 s` | `curr_med=118` (p95=`139`), `dur_med=27.4 s` | Thời gian chuyến theo tuyến rất ổn định; Car 2 chậm hơn Car 1 ~`0.9–1.3 s` ở mọi tuyến |
-| Tuyến mẫu `8 -> 1` (`down`) | `curr_med=255` (p95=`286`), `dur_med=26.6 s` | `curr_med=160` (p95=`181`), `dur_med=27.3 s` | Khẳng định **phải xây baseline riêng theo `(car, direction, floor_from, floor_to)`** |
-| Rung VS01 (`phase == "run"`) | `v_max` p50=`0.2–0.3`, max=`0.8–0.9 mm/s`; `a_max` p50=`0.4`, max=`1.0 m/s²` | Không có cảm biến | Chỉ nhảy `2–10` mức lượng tử (0.1/count) do gắn trên vỏ + cắt `10 Hz` + deadband |
-| Nhiệt độ VS01 | `36.2 – 40.3 °C` (phân giải `0.1 °C`) | Không có cảm biến | Tín hiệu mượt, dùng tốt ngay cho theo dõi xu hướng nhiệt |
+| Tổng số phiên đã ghi (14 ngày) | `7.689` | `6.162` | Tổng **13.851 chuyến**; ngày cao điểm `~1.586` chuyến/2 cabin, cuối tuần CN `~107–191` chuyến |
+| Phiên sạch (`is_baseline_eligible=1`) | `7.332` (`95.4%`) | `6.105` (`99.1%`) | Tự động loại `incomplete`, `MAINTENANCE`, `FAULT`, `FIRE`, `OVERLOAD`, `REGISTER_GAP` |
+| Phiên `MAINTENANCE` (bảo trì thật) | `345` (`21/11–24/11`) | `37` (`18/11–23/11`) | Tách sạch khỏi tập baseline (`23/11` riêng Car 1 có 289 chuyến bảo trì) |
+| Phiên `FAULT` / `FIRE` | `0` FAULT / `1` FIRE (`22/11`) | `1` FAULT (`18/11`) / `1` FIRE (`22/11`) | `18/11` FAULT kéo Health Score Car 2 xuống `83.1`; `22/11` là diễn tập chế độ cháy cả 2 cabin |
+| Dòng điện sạch chiều **Lên (`up`)** (`8481` raw) | p50=`185`, p95=`228`, p99=`241`, max=`423` | p50=`108`, p95=`159`, p99=`248`, max=`396` | Đã hiệu chuẩn rush-hour current gating (`current_max_warn_raw=380`, `current_mean_warn_raw=240`) |
+| Dòng điện sạch chiều **Xuống (`down`)** (`8481` raw) | p50=`232`, p95=`277`, p99=`291`, max=`400` | p50=`142`, p95=`181`, p99=`238`, max=`502` | **Car 1 vẫn cao gấp ~1.7× Car 2 trên cùng tuyến tầng** (cần RnD kiểm tra!) |
+| Tuyến mẫu `1 -> 8` (`up`) | `curr_med=210` (p95=`243`), `dur_med=27.5 s` | `curr_med=124` (p95=`139`), `dur_med=27.5 s` | Khẳng định phải xây baseline riêng theo `(car, direction, floor_from, floor_to)` (`972` tuyến nền) |
+| Tuyến mẫu `8 -> 1` (`down`) | `curr_med=255` (p95=`281`), `dur_med=27.2 s` | `curr_med=158` (p95=`181`), `dur_med=27.6 s` | Thời gian chuyến rất ổn định sau khi tách chuẩn các chuyến đảo chiều nhanh (*fast-reversal*) |
+| Rung VS01 — **Epoch v1** *(hộp đầu nối, `5.329` chuyến)* | `v_avg=0.41` (p95=`0.7`), `a_avg=0.58 m/s²` | Không có cảm biến | Nhiễu cộng hưởng vỏ kim loại; tách riêng bằng `car1_vs01_junction_box_v1` |
+| Rung VS01 — **Epoch v2** *(gối ổ bi NDE, `1.913` chuyến)* | `v_avg=0.07` (p95=`0.2`), `a_avg=0.22 m/s²` | Không có cảm biến | **Giảm 5.7× (`-83%`) nhiễu vận tốc vỏ & `-62%` gia tốc**; 0 báo giả khi chuyển mốc |
+| Nhiệt độ VS01 (Car 1) | v1 TB `39.7 °C` → v2 TB `41.8 °C` (`35.2–46.6 °C`) | Không có cảm biến | Đo trực tiếp thân gang gối ổ bi cao hơn vỏ ~2 °C, vẫn an toàn sâu dưới ngưỡng `65 °C` |
+| Cảnh báo tinh lọc (14 ngày) | `4 CRIT` / `17 WARN` | `2 CRIT` / `20 WARN` | Tổng `43` cảnh báo quan trọng (`0.31%` tổng chuyến); hiện `0/43` đã gắn feedback bảo trì |
 
 ### 2.3 Phát hiện quan trọng cần team RnD xác minh sớm
 1. **Chênh lệch dòng điện ~1.8× giữa Car 1 và Car 2 trên cùng hành trình** (ví dụ `0->1`: `151` vs `80`; `1->8`: `220` vs `118`; `8->1`: `255` vs `160`), kèm đỉnh `423–502`:
@@ -117,66 +120,74 @@ flowchart LR
 
 ---
 
-## 5. Cấu trúc Thư mục Chuẩn Mục tiêu (`src/elevator_pdm/`)
+## 5. Cấu trúc Thư mục Hiện tại (`src/elevator_pdm/`)
 
 ```text
 vibration/
 ├── pyproject.toml                         # Khai báo src-layout, deps core=[] và optional [pdm], [ml]
 ├── uv.lock
 ├── AGENTS.md                              # Project Rules
-├── README.md                              # Tổng quan dự án, cài đặt & chạy nhanh
+├── README.md                              # Tổng quan dự án, ảnh kết quả Pilot, cài đặt & chạy nhanh
 ├── config/
-│   └── sensors.json                       # Khai báo cabin, mount_epoch VS01, ngưỡng vật lý & scale
+│   └── sensors.json                       # Thông số Fuji FJ01-B, mount_epoch VS01 (v1/v2), ngưỡng cảnh báo
 ├── src/
 │   └── elevator_pdm/
 │       ├── __init__.py
 │       ├── collector/                     # THUẦN STDLIB — không import numpy/scipy
 │       │   ├── __init__.py
-│       │   ├── socketio_client.py         # Di chuyển từ root socketio_client.py
-│       │   ├── es_vs_01_ws.py             # Di chuyển từ root es_vs_01_ws.py
-│       │   └── session_logger.py          # Di chuyển từ root elevator_session_logger.py (+ ghi atomic)
+│       │   ├── socketio_client.py         # WebSocket + Engine.IO v4 + Socket.IO v5
+│       │   ├── es_vs_01_ws.py             # Giải mã thanh ghi ES-VS-01 & CLI `es-vs-01-ws`
+│       │   └── session_logger.py          # Cắt phiên (hỗ trợ fast-reversal), ghi JSON atomic + index.csv
 │       ├── hardware/                      # THUẦN STDLIB
 │       │   ├── __init__.py
-│       │   └── es_vs_01.py                # Di chuyển từ root es_vs_01.py
-│       ├── features/                      # Trích xuất đặc trưng chuyến (numpy/scipy)
+│       │   └── es_vs_01.py                # Đọc/cấu hình trực tiếp RS485 Modbus RTU (`es-vs-01`)
+│       ├── features/                      # Trích xuất đặc trưng chuyến
 │       │   ├── __init__.py
 │       │   ├── schema.py                  # Dataclasses: TripFeature, AnomalyEvent, HealthSummary
 │       │   └── extractor.py               # JSON phiên -> TripFeature (lọc phase == "run", tính năng lượng dòng, tốc độ, nhiệt...)
-│       ├── store/                         # Lưu trữ SQLite (data/pdm.db)
+│       ├── store/                         # Lưu trữ SQLite (data/pdm.db, WAL mode, schema v2)
 │       │   ├── __init__.py
-│       │   ├── migrations.py              # Tạo & nâng cấp schema SQLite
-│       │   └── sqlite_store.py            # CRUD, ingest checkpoint, query features/anomalies/health
-│       ├── anomaly/                       # Engine phát hiện bất thường
+│       │   ├── migrations.py              # Tạo & nâng cấp schema SQLite (gồm bảng anomaly_feedback)
+│       │   ├── sqlite_store.py            # CRUD, ingest checkpoint, reconcile_mount_epochs, process_lock
+│       │   └── archive.py                 # Nén lưu trữ dữ liệu JSON cũ đã ingest (mặc định dry-run)
+│       ├── anomaly/                       # Engine phát hiện bất thường 3 tầng + ML
 │       │   ├── __init__.py
-│       │   ├── base.py                    # Interface BaseDetector (mở cho thống kê & ML/scikit-learn)
-│       │   ├── baseline.py                # Tính & cập nhật baseline theo (car, route) và mount_epoch
+│       │   ├── base.py                    # Interface BaseDetector (mở cho thống kê & ML)
+│       │   ├── baseline.py                # Tính & cập nhật baseline theo (car, route) và sensor_epoch_id
 │       │   ├── rules.py                   # Detector tầng 1: quy tắc vật lý & cờ board điều khiển
-│       │   ├── statistical.py             # Detector tầng 2: Median/MAD (Modified Z-score) theo chế độ chạy
-│       │   ├── drift.py                   # Detector tầng 3: xu hướng EWMA/CUSUM theo ngày & so sánh chéo car1/car2
+│       │   ├── statistical.py             # Detector tầng 2: Median/MAD + rush-hour current gating
+│       │   ├── drift.py                   # Detector tầng 3: xu hướng EWMA theo ngày & so sánh chéo car1/car2
+│       │   ├── ml_detector.py             # Khảo sát A/B Isolation Forest ML (`benchmark-ml`)
 │       │   └── engine.py                  # Điều phối pipeline chấm điểm chuyến + tổng hợp sức khỏe ngày
-│       └── api/                           # Tầng dịch vụ trung lập (chờ RnD chọn adapter)
+│       └── api/                           # Tầng dịch vụ trung lập
 │           ├── __init__.py
-│           ├── service.py                 # Query service trả JSON DTO chuẩn
-│           └── cli.py                     # CLI: elevator-pdm ingest / analyze / status / export-json
-├── tests/
-│   ├── test_elevator_session_logger.py    # Toàn bộ 19 unit & replay tests hiện có
-│   ├── test_feature_extractor.py          # Test trích xuất đặc trưng & xử lý phase
-│   ├── test_sqlite_store.py               # Test ingest tăng dần, idempotent, khóa (car, run_number)
-│   └── test_anomaly_engine.py             # Test rule, baseline epoch, dữ liệu bất thường tổng hợp
-├── fixtures/                              # Giữ nguyên 2 file .jsonl replay chuẩn
+│           ├── service.py                 # Query service trả JSON DTO chuẩn (status/anomalies/health/trip/feedback)
+│           ├── http_server.py             # Read-only HTTP JSON API siêu nhẹ (`elevator-pdm serve`)
+│           └── cli.py                     # CLI: elevator-pdm run/ingest/analyze/status/health/anomalies/feedback/archive/benchmark-ml/serve
+├── scripts/
+│   └── generate_report_images.py          # Sinh tự động bộ 3 ảnh PNG 3200×1800px báo cáo Pilot từ data/pdm.db
+├── tests/                                 # 40 tests (toàn bộ pass)
+│   ├── test_elevator_session_logger.py    # Unit & replay tests (gồm fast-reversal & rollover)
+│   ├── test_feature_extractor.py          # Test trích xuất đặc trưng, phase & mount_epoch
+│   ├── test_sqlite_store.py               # Test ingest tăng dần, idempotent, reconcile_mount_epochs
+│   ├── test_anomaly_engine.py             # Test rules, MAD, rush-hour current gating, drift, fault injection
+│   └── test_phase3_ops_and_ml.py          # Test feedback, archive, lock, HTTP API, CLI & Isolation Forest ML
+├── fixtures/                              # 2 file .jsonl replay chuẩn thực tế
 ├── deploy/
-│   ├── elevator-logger.service            # Giữ nguyên, tương thích 100%
+│   ├── elevator-logger.service            # Systemd service thu thập live 24/7
 │   ├── elevator-pdm.service               # Oneshot service chạy `elevator-pdm run`
-│   └── elevator-pdm.timer                 # Systemd timer kích hoạt mỗi 2–5 phút
+│   └── elevator-pdm.timer                 # Systemd timer kích hoạt mỗi 3 phút
 ├── docs/
-│   ├── pdm-roadmap.md                     # Tài liệu này
-│   ├── elevator-session-vibration-plan.md # Chuyển từ root vào docs/
-│   ├── es-vs-01-assessment.md             # Chuyển từ root vào docs/
-│   ├── Address_Elevator.md                # Chuyển từ root vào docs/
-│   └── MGX75_MANUAL.md                    # Chuyển từ root vào docs/
+│   ├── pdm-roadmap.md                     # Tài liệu này (Living Document v1.0)
+│   ├── elevator-session-vibration-plan.md # Đặc tả cắt phiên & nhật ký vị trí cảm biến (§8.1)
+│   ├── es-vs-01-assessment.md             # Đánh giá cảm biến ES-VS-01
+│   ├── Address_Elevator.md                # Bảng thanh ghi biến tần INVT
+│   ├── MGX75_MANUAL.md                    # (Tham chiếu lịch sử — máy thực tế là Fuji FJ01-B)
+│   └── report_images/                     # Bộ 3 ảnh PNG báo cáo Pilot (16:9, 3200×1800px)
 └── data/                                  # (gitignored)
-    ├── sessions/car1 & car2/              # Dữ liệu JSON thô không đổi
-    └── pdm.db                             # SQLite Feature, Baseline & Anomaly Store
+    ├── sessions/car1 & car2/              # Dữ liệu JSON thô bất biến (chỉ đọc đối với PdM)
+    ├── archives/                          # Bản nén dữ liệu phiên cũ (tạo khi chạy archive)
+    └── pdm.db                             # SQLite Feature, Baseline, Anomaly & Feedback Store
 ```
 
 ### Bảo toàn tương thích ngược trong `pyproject.toml`
@@ -294,11 +305,20 @@ erDiagram
         text summary_json
     }
 
+    ANOMALY_FEEDBACK {
+        int id PK
+        int anomaly_id FK
+        text label
+        text note
+        text created_at
+    }
+
     SENSOR_MOUNT_EPOCHS ||--o{ TRIP_FEATURES : "gắn nhãn mốc"
     TRIP_FEATURES ||--o{ ANOMALIES : "sinh cảnh báo"
+    ANOMALIES ||--o{ ANOMALY_FEEDBACK : "xác nhận bảo trì"
 ```
 
-- **Chống đọc trùng (Idempotent Ingest):** `session_key = f"car{car}/{filename}"`. Mỗi chu kỳ quét chỉ đọc file chưa tồn tại trong `TRIP_FEATURES`.
+- **Chống đọc trùng (Idempotent Ingest) & Đồng bộ Epoch:** `session_key = f"car{car}/{filename}"`. Mỗi chu kỳ quét chỉ đọc file chưa có trong `TRIP_FEATURES`, đồng thời tự động chạy `reconcile_mount_epochs()` để cập nhật lại `sensor_epoch_id` khi `config/sensors.json` bổ sung mốc lắp cảm biến mới.
 - **Sẵn sàng join `face_recog_app`:** Index trên `(car, run_number)` và cột mở rộng `passenger_count_ext` (mặc định `NULL`).
 
 ### 6.2 Bộ Trích xuất Đặc trưng (`features/extractor.py`)
@@ -331,45 +351,41 @@ class BaseDetector(Protocol):
   - Dùng **Modified Z-score** (bền vững trước outlier và phân phối lệch):
     $$z = \frac{0.6745 \cdot (x - \text{median})}{\max(\text{MAD}, \varepsilon)}$$
   - Áp dụng cho: `duration_s` (có bù `start_uncertainty_s` / `stop_uncertainty_s` để tránh báo giả do nhịp `iot_core` thưa), `current_max_abs`, `current_mean_abs`, `speed_max`, và (riêng theo `sensor_epoch_id`) `temp_mean`, `vib_a_max`, `vib_v_max`.
-  - **Chống báo động giả:** Phân mức `INFO` / `WARNING` / `CRITICAL`; chỉ nâng lên `WARNING` khi bất thường lặp lại hoặc vượt ngưỡng mạnh kèm độ bất định thấp (`start_uncertainty_s < 6s`).
+  - **Chống báo động giả (đã hiệu chuẩn 2026-11-30):** Phân mức `INFO` / `WARNING` / `CRITICAL`; chỉ nâng lên `WARNING` khi bất thường vượt ngưỡng mạnh kèm độ bất định thấp (`start_uncertainty_s < 6s`). Riêng dòng điện áp dụng **rush-hour current gating** (kiểm tra đồng thời p99 của tuyến và sàn ngưỡng định mức `current_max_warn_raw=380`, `current_mean_warn_raw=240` theo `Fuji FJ01-B` `In = 37 A`) để không báo giả giờ cao điểm.
 - **Tầng 3 — Theo dõi trôi xu hướng & So sánh chéo (`drift.py`):**
-  - **EWMA / CUSUM theo ngày** trên phần dư chuẩn hóa (residual so với baseline tuyến): phát hiện suy giảm âm ỉ (ví dụ dòng trung bình tăng đều `+1%`/tuần hoặc nhiệt độ nền tăng `+3 °C` ở cùng mật độ chuyến).
+  - **EWMA theo ngày** trên phần dư chuẩn hóa (residual so với baseline tuyến): phát hiện suy giảm âm ỉ (ví dụ dòng trung bình tăng đều `+1%`/tuần hoặc nhiệt độ nền tăng `+3 °C` ở cùng mật độ chuyến).
   - **So sánh chéo Car 1 vs Car 2:** Theo dõi tỷ số tương đối `(curr_car1 / curr_car2)` và hiệu thời gian chạy theo ngày; nếu một cabin xấu đi trong khi cabin kia giữ nguyên → tách được lỗi cơ khí khỏi ảnh hưởng nhiệt độ thời tiết / nguồn điện toà nhà.
-- **Lớp mở rộng ML (Khảo sát ở Phase 3+):**
-  - Khi tích lũy đủ dữ liệu sạch (≥ 30 ngày) và có `scikit-learn` (`uv sync --extra ml`), có thể thêm `IsolationForestDetector` thực thi cùng `BaseDetector` trên vector đa biến (`duration_s`, `current_mean_abs`, `current_max_abs`, `speed_max`, `temp_mean`, `vib_a_max`) để bắt bất thường tương quan phi tuyến mà thống kê đơn biến bỏ sót, và so sánh A/B với Tầng 2.
+- **Lớp mở rộng ML (Đã hiện thực khảo sát A/B trong `ml_detector.py`):**
+  - `IsolationForestDetector` thực thi cùng `BaseDetector` trên vector đa biến (`duration_s`, `current_mean_abs`, `current_max_abs`, `speed_max`, `temp_mean`, `vib_a_max`), so sánh đối chứng A/B với Tầng 2 qua lệnh `elevator-pdm benchmark-ml` (khi cài `--extra ml`).
 
 ### 6.4 Hợp đồng tích hợp cho Team RnD (`api/service.py`)
 
-Dù team RnD chọn phương thức giao vận nào, lõi `api/service.py` cung cấp sẵn 4 hàm truy vấn trả JSON chuẩn:
-1. `get_system_status()` → trạng thái ingest mới nhất, số phiên theo cabin, `mount_epoch` hiện hành, `health_score` mới nhất của Car 1 & Car 2.
-2. `list_anomalies(car, since_ms, min_severity, limit)` → danh sách sự kiện bất thường kèm ngữ cảnh và giá trị kỳ vọng.
-3. `get_daily_health(car, days=14)` → chuỗi sức khỏe & chỉ số trôi theo ngày để vẽ biểu đồ trên dashboard.
-4. `get_trip_detail(session_key)` → chi tiết đặc trưng chuyến + danh sách bất thường liên quan.
-
-**3 phương án adapter đề xuất team RnD lựa chọn:**
-- **Phương án A (Nhẹ nhất):** Gọi lệnh CLI `elevator-pdm export-json ...` hoặc đọc trực tiếp `data/pdm.db` (SQLite read-only).
-- **Phương án B (Phổ biến nhất cho Dashboard LAN):** Chạy thêm service HTTP JSON chỉ-đọc siêu nhẹ (FastAPI/stdlib `http.server` trên cổng nội bộ, ~15–25 MB RAM) cung cấp 4 endpoint tương ứng.
-- **Phương án C (Event-driven):** Đẩy chủ động các sự kiện `WARNING`/`CRITICAL` qua HTTP Webhook hoặc Socket.IO về backend hiện có ngay sau mỗi lần quét.
+Lõi `api/service.py` cung cấp các hàm truy vấn trả JSON chuẩn (`get_system_status`, `list_anomalies`, `get_daily_health`, `get_trip_detail`, `record_feedback`, `list_routes`) và đã sẵn sàng 2/3 adapter:
+- **Phương án A (Đã sẵn sàng):** Gọi CLI `elevator-pdm status/health/anomalies/trip --json` hoặc đọc trực tiếp `data/pdm.db` (SQLite read-only).
+- **Phương án B (Đã sẵn sàng cho Dashboard LAN):** Chạy Read-only HTTP JSON API siêu nhẹ (`elevator-pdm serve --host 127.0.0.1 --port 8765`, thuần stdlib `http.server`).
+- **Phương án C (Event-driven — mở rộng khi RnD chốt):** Đẩy chủ động sự kiện `WARNING`/`CRITICAL` qua HTTP Webhook hoặc Socket.IO về backend hiện có ngay sau mỗi lần quét.
 
 ---
 
-## 7. Kế hoạch Triển khai theo Giai đoạn
+## 7. Tiến độ & Kế hoạch Triển khai theo Giai đoạn
 
-| Giai đoạn | Nội dung công việc chính | Đầu ra (Deliverables) | Tiêu chí nghiệm thu |
+| Giai đoạn | Trạng thái | Nội dung công việc chính | Kết quả thực tế / Đầu ra |
 |---|---|---|---|
-| **Phase 0: Chốt thiết kế & Xác minh hiện trường** *(hiện tại)* | - Team RnD duyệt tài liệu `docs/pdm-roadmap.md`.<br>- Xác minh scale `8481`/`8482` và nguyên nhân dòng Car 1 cao gấp ~1.8× Car 2.<br>- Chốt phương án adapter tích hợp (A/B/C) và lịch dời `VS01`. | - Biên bản/xác nhận thông số trong `config/sensors.json`.<br>- Quyết định giao thức tích hợp từ RnD. | Chốt đủ 3 đầu mục RnD ở mục 8 bên dưới. |
-| **Phase 1: Chuẩn hóa cấu trúc & SQLite Feature Store** | - Di chuyển code vào `src/elevator_pdm/`, chuyển tài liệu vào `docs/`, thêm ghi atomic cho `session_logger.py`.<br>- Cập nhật `pyproject.toml`, `AGENTS.md`, skills.<br>- Xây `features/extractor.py` + `store/sqlite_store.py` + `config/sensors.json`. | - Package `src/elevator_pdm/` hoàn chỉnh.<br>- Lệnh `elevator-pdm ingest` nạp được toàn bộ `7.600+` phiên thực vào `data/pdm.db`. | - 19/19 test cũ + unit test mới pass.<br>- `elevator-logger` & systemd unit chạy không lỗi.<br>- Ingest toàn bộ lịch sử chạy < 15 giây, chạy lại idempotent (0 bản ghi trùng). |
-| **Phase 2: Anomaly Detection Engine Mức 1 & Backtest** | - Xây `baseline.py`, `rules.py`, `statistical.py`, `drift.py`, `engine.py`.<br>- Chạy backtest trên toàn bộ dữ liệu thực tế từ `18/11` đến thời điểm chạy. | - Lệnh `elevator-pdm analyze` và `daily_health` trong `data/pdm.db`.<br>- Báo cáo backtest kiểm chứng trên dữ liệu thực (bắt đúng phiên `FAULT`, `FIRE`, các đỉnh dòng bất thường mà không báo giả trên phiên bình thường). | - Tỷ lệ false positive trên tập phiên sạch < 1–2%.<br>- Toàn bộ test tổng hợp (synthetic fault injection: kéo dài thời gian, tăng dòng +30%, tăng nhiệt +10 °C, đổi `mount_epoch`) pass 100%. |
-| **Phase 3: Tích hợp RnD & Vận hành nền** | - Triển khai adapter theo lựa chọn của RnD (CLI/HTTP/Webhook).<br>- Cài đặt `deploy/elevator-pdm.timer` (chạy mỗi 2–5 phút).<br>- Khảo sát thực nghiệm thêm `scikit-learn` (Isolation Forest) nếu Tầng 2–3 còn điểm mù đa biến. | - Service chạy nền ổn định trên Orange Pi.<br>- Báo cáo so sánh thống kê vs ML (nếu bật khảo sát `ml`). | - Vận hành liên tục 7 ngày không lỗi, RAM đỉnh < 100 MB, không ảnh hưởng `elevator-logger`. |
-| **Phase 4: Mở rộng PdM Mức 2** *(khi có phần cứng/dữ liệu mới)* | - Cập nhật `mount_epoch` mới khi dời `VS01` lên thân máy kéo.<br>- Hỗ trợ khối lỗi biến tần `0x3000+` khi `iot_core` bổ sung.<br>- Tích hợp join `face_recog_app` (`run_number`) và kênh accelerometer thô (ADXL355) cho phân tích phổ ổ bi. | - Baseline `mount_epoch` mới sạch.<br>- Module xử lý phổ rung / đánh giá tải trọng theo hành khách. | Phát hiện xu hướng suy giảm cơ khí với độ tin cậy cao, có vòng phản hồi đối chiếu nhật ký bảo trì thật. |
+| **Phase 0: Chốt thiết kế & Xác minh hiện trường** | **Hoàn thành phần lõi** *(còn mở 2 câu hỏi RnD ở §8)* | - Xác nhận nhãn máy kéo thật **Fuji `FJ01-B`** (`2026-11-27`) và cập nhật `config/sensors.json`.<br>- Dời cảm biến `VS01` sang cổ trụ gối ổ bi NDE (`2026-11-27 15:00`).<br>- Còn mở: xác minh scale `8481`/`8482` (chênh dòng ~1.7× Car 1/Car 2) & chốt giao thức tích hợp ngoài. | - Cấu hình chuẩn `config/sensors.json` với thông số Fuji `FJ01-B` và 2 mốc `mount_epoch`.<br>- Tài liệu kiến trúc sống `docs/pdm-roadmap.md` v1.0. |
+| **Phase 1: Chuẩn hóa cấu trúc & SQLite Feature Store** | **Hoàn thành** | - Tái cấu trúc hoàn toàn sang `src/elevator_pdm/`, thêm ghi JSON atomic và tách chuyến đảo chiều nhanh (*fast-reversal*) trong `session_logger.py`.<br>- Xây `features/extractor.py`, `store/sqlite_store.py` (WAL, schema v2, `reconcile_mount_epochs`). | - Package `src/elevator_pdm/` hoàn chỉnh.<br>- Ingest tăng dần idempotent `13.851` chuyến thực tế từ `18/11` vào `data/pdm.db`. |
+| **Phase 2: Anomaly Detection Engine Mức 1 & Backtest** | **Hoàn thành** | - Xây `baseline.py`, `rules.py`, `statistical.py` (+ rush-hour current gating), `drift.py`, `engine.py`.<br>- Backtest thực địa 14 ngày + synthetic fault injection tests. | - `972` tuyến baseline, `daily_health` 14 ngày ổn định.<br>- Bắt đúng `FAULT` Car 2 (`18/11`), `OVERLOAD` Car 1 (`25/11`), đỉnh dòng bất thường (`19/11`), và 2 chuyến tháo lắp cảm biến (`27/11`); tỷ lệ cảnh báo toàn hệ thống chỉ `0.31%`. |
+| **Phase 3: Tích hợp, Vận hành nền & Báo cáo** | **Hoàn thành** | - Triển khai `deploy/elevator-pdm.{service,timer}` (3 phút/lần, `MemoryMax=256M`), khóa `data/.pdm.lock`.<br>- Xây Read-only HTTP JSON API (`http_server.py`), `archive.py`, `feedback`, `IsolationForestDetector` (`benchmark-ml`) và `scripts/generate_report_images.py`. | - **40/40 unit, replay & ML/ops tests pass**.<br>- Vận hành nền ổn định 14 ngày trên Orange Pi, xuất bộ 3 ảnh PNG báo cáo Pilot (`docs/report_images/`). |
+| **Phase 4: Vận hành Feedback Loop & Mở rộng Mức 2** | **Đang triển khai** *(Ưu tiên hiện tại)* | - **Đã xong:** Dời `VS01` lên gối ổ bi NDE (`v2`), giảm `-83%` nhiễu vận tốc vỏ.<br>- **Ưu tiên ngay:** Triển khai **Maintenance Feedback Loop** (`elevator-pdm feedback`) với đội bảo trì để xác nhận `43` cảnh báo hiện có & tinh chỉnh ngưỡng.<br>- **Mở rộng sau:** Hỗ trợ khối lỗi `0x3000+`, join `face_recog_app` (`run_number`), cân nhắc thêm cảm biến cho Car 2 / accelerometer thô (ADXL355). | - Khép kín vòng phản hồi bảo trì (đo Precision/Recall thực tế).<br>- Nền tảng dữ liệu có nhãn phục vụ tối ưu ML và nhân rộng nhiều thang máy. |
 
 ---
 
-## 8. Danh sách Đầu mục cần Team RnD Phản hồi để Chốt
+## 8. Đầu mục Ưu tiên & Danh sách Cần Team RnD Phản hồi
 
-1. **Giao thức tích hợp đầu ra (Mục 6.4):** Team RnD chọn phương án **A** (CLI JSON / đọc SQLite), **B** (Read-only HTTP JSON API), hay **C** (Webhook/Socket.IO)? Nếu chọn B hoặc C, cần định nghĩa định dạng payload/port ưu tiên.
-2. **Xác minh thanh ghi dòng/áp (`8481`/`8482`) & chênh lệch Car 1 vs Car 2 (Mục 2.3):** Xác nhận hệ số quy đổi đơn vị thực tế của `8481`, `8482` và lý do `8481` của Car 1 lớn hơn Car 2 ~1.8× trên cùng tuyến tầng.
-3. **Kế hoạch phần cứng (`iot_core` & `VS01`):**
-   - `iot_core` có kế hoạch mở thêm khối thanh ghi lỗi biến tần `0x3000+` (`12288/12290`) trong ngắn hạn không?
-   - Thời điểm dự kiến dời `VS01` từ hộp đầu nối sang thân máy kéo Car 1 (và có dự kiến gắn thêm cảm biến cho Car 2 hoặc accelerometer thô Mức 2 không)?
-4. **Quy trình xác nhận cảnh báo (Feedback loop):** Khi hệ thống ghi nhận bất thường `WARNING`/`CRITICAL`, kỹ thuật viên có kênh ghi lại kết quả kiểm tra thực tế (đúng lỗi / báo giả / đang bảo trì) để hiệu chỉnh ngưỡng không?
+1. **Ưu tiên trước mắt — Quy trình xác nhận cảnh báo (Maintenance Feedback Loop):**
+   - Hiện có `43` cảnh báo quan trọng (`6 CRITICAL`, `37 WARNING`) nhưng `0/43` được gắn nhãn thực địa (`TP=0, FP=0`).
+   - Đề xuất phối hợp đội bảo trì đối chiếu định kỳ hàng tuần và gắn nhãn qua `elevator-pdm feedback <id> --label true_positive|false_positive --note "..."` để phân biệt lỗi thật với thao tác bảo trì (như 2 đỉnh rung tháo lắp cảm biến lúc `14:58–14:59` ngày `27/11`) và tinh chỉnh ngưỡng.
+2. **Giao thức tích hợp đầu ra (Mục 6.4):** Đã triển khai sẵn **Phương án A** (CLI JSON / SQLite read-only) và **Phương án B** (Read-only HTTP JSON API tại `elevator-pdm serve`). Chờ team RnD chọn phương án tích hợp chính thức (hoặc yêu cầu bổ sung Phương án C — Webhook/Socket.IO).
+3. **Xác minh thanh ghi dòng/áp (`8481`/`8482`) & chênh lệch Car 1 vs Car 2 (Mục 2.3):** Xác nhận hệ số quy đổi đơn vị thực tế của `8481`, `8482` và lý do `8481` của Car 1 lớn hơn Car 2 ~1.7× trên cùng tuyến tầng dù cùng model máy kéo Fuji `FJ01-B`.
+4. **Kế hoạch phần cứng (`iot_core` & cảm biến mở rộng):**
+   - *(Đã hoàn tất 2026-11-27)* Dời `VS01` từ hộp đầu nối sang cổ trụ gang gối ổ bi NDE máy kéo Car 1 (`car1_vs01_nde_bearing_hub_v2`).
+   - *(Còn mở)* `iot_core` có kế hoạch mở thêm khối thanh ghi lỗi biến tần `0x3000+` (`12288/12290`), và dự án có kế hoạch gắn thêm cảm biến cho Car 2 hoặc accelerometer thô Mức 2 (ADXL355) trong giai đoạn sau không?
