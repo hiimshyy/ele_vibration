@@ -340,6 +340,95 @@ class TestSessionManager(unittest.TestCase):
             self.assertEqual(sessions[0]["duration_s"], 8.0)
             self.assertEqual(sessions[0]["stop_uncertainty_s"], 2.0)
 
+    def test_fast_reversal_in_closing_splits_into_two_sessions(self):
+        """Đảo chiều nhanh (< POST_ROLL_S) trong pha CLOSING phải chốt phiên cũ và mở phiên mới."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            at = at_factory(datetime(2026, 11, 30, 13, 58, 0))
+
+            def vib(sec, a):
+                mgr.on_vibration({"10-3": a, "0-3": 420, "TS": "2026-11-30T06:58:00.000Z"},
+                                 now=at(sec), mono=sec)
+
+            # Đứng yên ở tầng 3 (raw 4)
+            base = {"8480-1": 1280, "8473-1": 0, "8465-1": 4, "8464-1": 1194,
+                    "8448-1": 519986 & 0xFFFF, "8449-1": 519986 >> 16}
+            mgr.on_elevator(dict(base), now=at(0.0), mono=0.0)
+            vib(0.5, 1)
+
+            # Chuyến 1: chạy LÊN tầng 3 -> 6 (rn=519987)
+            mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 236}, now=at(2.0), mono=2.0)
+            vib(4.0, 3)
+            mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 1506, "8465-1": 7, "8464-1": 2322,
+                             "8448-1": 519987 & 0xFFFF, "8449-1": 519987 >> 16},
+                            now=at(10.0), mono=10.0)
+            vib(11.0, 2)
+
+            # Dừng ở tầng 6 lúc t=12.0s (bit1=down, bit2=0) -> CLOSING
+            stopped_f6 = {**base, "8480-1": 1282, "8473-1": 0, "8465-1": 7, "8464-1": 2322,
+                          "8448-1": 519987 & 0xFFFF, "8449-1": 519987 >> 16}
+            mgr.on_elevator(stopped_f6, now=at(12.0), mono=12.0)
+            self.assertEqual(mgr.state, esl.CLOSING)
+            vib(12.8, 1)
+
+            # 1.7s sau (< POST_ROLL_S=2.0s): đảo chiều chạy XUỐNG 6 -> 3
+            mgr.on_elevator({**stopped_f6, "8480-1": 1286, "8473-1": 30}, now=at(13.7), mono=13.7)
+            self.assertEqual(mgr.state, esl.RUNNING)
+            vib(16.0, 4)
+            mgr.on_elevator({**stopped_f6, "8480-1": 1286, "8473-1": 1506, "8465-1": 4, "8464-1": 1194,
+                             "8448-1": 519988 & 0xFFFF, "8449-1": 519988 >> 16},
+                            now=at(20.0), mono=20.0)
+            mgr.on_elevator({**base, "8480-1": 1280, "8473-1": 0, "8465-1": 4, "8464-1": 1194,
+                             "8448-1": 519988 & 0xFFFF, "8449-1": 519988 >> 16},
+                            now=at(24.0), mono=24.0)
+            mgr.tick(now=at(35.0), mono=35.0)
+
+            sessions = read_sessions(tmpdir)
+            self.assertEqual(len(sessions), 2)
+            s1, s2 = sessions
+            self.assertEqual((s1["direction"], s1["floor_from"], s1["floor_to"]), ("up", 3, 6))
+            self.assertEqual((s2["direction"], s2["floor_from"], s2["floor_to"]), ("down", 6, 3))
+            self.assertEqual(s1["run_number"], 519987)
+            self.assertEqual(s2["run_number"], 519988)
+            self.assertEqual(s2["run_counter_delta"], 1)
+            self.assertAlmostEqual(s1["duration_s"], 10.0, places=2)
+            self.assertAlmostEqual(s2["duration_s"], 10.3, places=2)
+            self.assertAlmostEqual(s2["start_uncertainty_s"], 1.7, places=2)
+            allowed = ["pre", "start_window", "run", "stop_window", "post"]
+            for s in sessions:
+                phases = [v["phase"] for v in s["vibration"]]
+                self.assertEqual(phases, sorted(phases, key=allowed.index))
+
+    def test_run_number_increment_in_closing_splits_same_direction_trips(self):
+        """Cùng chiều nhưng run_number đã tăng trong CLOSING cũng phải tách phiên mới."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
+            mgr.on_connect()
+            at = at_factory(datetime(2026, 11, 30, 14, 0, 0))
+            base = {"8480-1": 1280, "8473-1": 0, "8465-1": 2, "8464-1": 314,
+                    "8448-1": 100, "8449-1": 1}
+            mgr.on_elevator(dict(base), now=at(0.0), mono=0.0)
+            mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 900, "8448-1": 101}, now=at(1.0), mono=1.0)
+            mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 1400, "8465-1": 5, "8448-1": 101},
+                            now=at(4.0), mono=4.0)
+            mgr.on_elevator({**base, "8480-1": 1280, "8473-1": 0, "8465-1": 5, "8448-1": 101},
+                            now=at(6.0), mono=6.0)
+            self.assertEqual(mgr.state, esl.CLOSING)
+            # 1.2s sau: chạy tiếp cùng chiều LÊN nhưng run_number đã tăng lên 102
+            mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 600, "8465-1": 5, "8448-1": 102},
+                            now=at(7.2), mono=7.2)
+            mgr.on_elevator({**base, "8480-1": 1285, "8473-1": 1400, "8465-1": 8, "8448-1": 102},
+                            now=at(10.0), mono=10.0)
+            mgr.on_elevator({**base, "8480-1": 1280, "8473-1": 0, "8465-1": 8, "8448-1": 102},
+                            now=at(12.0), mono=12.0)
+            mgr.tick(now=at(25.0), mono=25.0)
+            sessions = read_sessions(tmpdir)
+            self.assertEqual(len(sessions), 2)
+            self.assertEqual((sessions[0]["floor_from"], sessions[0]["floor_to"]), (1, 4))
+            self.assertEqual((sessions[1]["floor_from"], sessions[1]["floor_to"]), (4, 7))
+            self.assertEqual(sessions[1]["run_counter_delta"], 1)
+
     def test_disconnect_during_settling_keeps_trip_complete(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = esl.SessionManager(make_cfg(tmpdir, car=1))
