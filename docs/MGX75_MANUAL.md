@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Tài liệu tham chiếu lịch sử:** Ngày `2026-11-27`, qua ảnh nhãn máy thực tế đã xác nhận cả 2 cabin (`car 1`, `car 2`) sử dụng máy kéo gearless **FUJI ML ELEVATOR SDN.BHD — `FJ01-B`** (`15.9 kW`, `380 V`, `In = 37 A`, `30 cực`, puly `Ø400 mm`, treo `2:1`, `191 rpm` @ `2.0 m/s`, khối lượng `390 kg`), **không phải Montanari MGX75**. File này chỉ giữ lại để tham chiếu lịch sử phân tích ban đầu; mọi thông số kỹ thuật chuẩn hiện tại xem tại [`config/sensors.json`](../config/sensors.json) và [`docs/pdm-roadmap.md`](pdm-roadmap.md).
+
 # INSTALLATION, USE AND MAINTENANCE MANUAL
 
 ## MGX75 Gearless Traction Machine

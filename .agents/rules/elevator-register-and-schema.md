@@ -12,6 +12,8 @@ Mọi thay đổi trong `src/elevator_pdm/collector/session_logger.py` phải gi
   - Chỉ ghép `(run_hi << 16) | run_lo` khi **cả hai** thanh ghi đều có mặt.
   - Luôn đi qua `reconcile_run_number(prev, candidate)` để chống nhảy `±65536` khi `8448` tràn `65535 -> 0` giữa hai gói delta khác nhau.
   - Cập nhật `run_number` suốt phiên (đến cả `SETTLING`) vì `8448` thường tăng trễ 1 chu kỳ sau khi `bit 2` bật.
+- **Tách chuyến đảo chiều nhanh trong `CLOSING` (*fast-reversal*)**:
+  - Khi đang ở pha `CLOSING` mà `bit 2` bật lại `1` trong `< POST_ROLL_S`: nếu chiều chạy đảo ngược so với phiên đang đóng **hoặc** `run_number` đã tăng thì bắt buộc chốt phiên cũ ngay và mở phiên mới; chỉ gộp phiên khi cùng chiều và chưa tăng `run_number`.
 - **Bitmask `TrafficFlag`**:
   - Giữ nguyên giá trị bit: `REGISTER_GAP (1<<5)`, `SHUTDOWN (1<<8)`, `MAINTENANCE (1<<9)`, `FAULT (1<<10)`, `FIRE (1<<11)`, `INDEPENDENT (1<<12)`, `PARKING (1<<13)`, `OVERLOAD (1<<14)`.
 

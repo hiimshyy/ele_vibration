@@ -1,7 +1,7 @@
 # Plan: Thu thập dữ liệu cảm biến rung theo từng phiên hoạt động của thang máy
 
-> Trạng thái: **đã hiện thực, đồng bộ quy ước thanh ghi với `face_recog_app` (`src/elevator_registers.h`, `db/traffic.db`); cập nhật 2026-11-17 theo nhịp dữ liệu đo live (§5.1).**
-> Liên quan: `es_vs_01_ws.py` (nhận rung qua Socket.IO), `Address_Elevator.md` (bảng địa chỉ biến tần), `es-vs-01-assessment.md` (giới hạn của cảm biến rung).
+> Trạng thái: **đã hiện thực trong `src/elevator_pdm/collector/`, vận hành nền 24/7 trên Orange Pi, đồng bộ quy ước thanh ghi với `face_recog_app` (`src/elevator_registers.h`, `db/traffic.db`); cập nhật 2026-12-01 (Fuji `FJ01-B`, dời `VS01` v2, tách chuyến fast-reversal & ghi atomic).**
+> Liên quan: `src/elevator_pdm/collector/es_vs_01_ws.py` (nhận rung qua Socket.IO), `Address_Elevator.md` (bảng địa chỉ biến tần), `es-vs-01-assessment.md` (giới hạn của cảm biến rung), `pdm-roadmap.md` (kiến trúc & tiến độ PdM).
 
 ---
 
@@ -9,9 +9,9 @@
 
 Ghi lại dữ liệu controller **cắt theo từng phiên chạy của cả hai cabin** (car 1 và car 2), kèm dữ liệu cảm biến rung ES-VS-01 (VS01) cho car 1: mỗi lần cabin bắt đầu chạy đến khi dừng là một "phiên" (session/trip), kèm hướng chạy (lên/xuống) và tốc độ trong suốt phiên. Car 2 không có cảm biến rung, nhưng dòng điện, tốc độ và thời gian chuyến của nó vẫn dùng được cho PdM máy kéo car 2.
 
-**Bối cảnh thiết bị (xác nhận 2026-11-18):**
-- Máy kéo **gearless Montanari MGX75**, gần như chắc là bản 180 rpm, treo cáp 2:1 (suy từ tốc độ đo được; cần xác nhận trên nhãn máy). Trục quay 3.0 Hz, tần số lỗi ổ bi ước lượng ~10–30 Hz, sát ngưỡng cắt 10 Hz của ES-VS-01. ES-VS-01 chắc chắn dùng được cho **nhiệt độ**. Kênh rung có thể thấy lỗi ổ bi khi đã nặng và rung điện từ (36/72 Hz), nhưng không phát hiện sớm được (`es-vs-01-assessment.md` §1).
-- VS01 hiện gắn trên **hộp đầu nối điện / vỏ bảo vệ** của máy kéo car 1, và sẽ được chuyển vị trí. Dữ liệu rung và nhiệt độ trước khi chuyển chỉ phản ánh vỏ/hộp đầu nối, không dùng làm baseline. Ghi ngày chuyển và vị trí mới vào bảng §8.1.
+**Bối cảnh thiết bị (xác nhận nhãn máy thật 2026-11-27):**
+- Cả 2 cabin đều dùng máy kéo gearless **FUJI ML ELEVATOR SDN.BHD — `FJ01-B`** (`15.9 kW`, `380 V`, `In = 37 A`, **30 cực**, puly **Ø400 mm**, treo cáp **2:1**, `191 rpm` @ `2.0 m/s`, khối lượng **390 kg** — *đính chính thông tin cũ 2026-11-18 từng tạm đối chiếu với Montanari MGX75*). Ở tốc độ chạy thực tế `~1.506 m/s`, trục quay **`1X ≈ 2.40 Hz`** (~144 rpm), tần số điện từ stator **36 / 72 Hz**. ES-VS-01 chắc chắn dùng tốt cho **nhiệt độ**, còn kênh rung phù hợp làm kênh phụ (rung tổng ISO/trend), không thay thế được accelerometer thô cho phát hiện sớm lỗi ổ bi (`es-vs-01-assessment.md` §1).
+- `VS01` đã được dời từ **hộp đầu nối điện / vỏ bảo vệ** (`car1_vs01_junction_box_v1`) sang **cổ trụ gang đúc gối ổ bi trung tâm phía encoder/NDE** bằng đế nam châm từ `2026-11-27T15:00:00` (`car1_vs01_nde_bearing_hub_v2`). Hai giai đoạn được tách baseline độc lập theo `sensor_epoch_id` (xem bảng §8.1).
 
 Mỗi phiên lưu:
 - Siêu dữ liệu: id phiên, thời điểm bắt đầu/kết thúc, thời lượng, hướng, tốc độ đỉnh, tầng đi–đến, số thứ tự chuyến.
@@ -47,7 +47,7 @@ Một kết nối Socket.IO, subscribe hai thiết bị, cùng nghe sự kiện 
 | `0x2117` CTB input (8471) | `8471-<car>` | bit2=quá tải, bit3=mở hết, bit4=đóng hết | cờ `OVERLOAD`, trạng thái cửa |
 | `0x2118` Đầu ra cửa (8472) | `8472-<car>` | bit5=mở, bit6=đóng | trạng thái đóng/mở cửa |
 | `0x2013` Gọi tầng cabin (8211) | `8211-<car>` | bitmask tầng 0-based | mask gọi tầng trong cabin |
-| `0x2121`/`0x2122` Dòng/Áp (8481/8482) | `8481-<car>`,`8482-<car>` | `8481` signed 16-bit bù hai, **nhiều khả năng đơn vị 0.1 A** (thô tối đa 252 khi chạy = 25.2 A, khớp In 14.5 A / Imax 28 A của MGX75 180 rpm); `8482` uint16, chưa rõ scale | dòng điện & điện áp motor. File lưu giá trị thô (`current_raw`, `voltage_raw`) |
+| `0x2121`/`0x2122` Dòng/Áp (8481/8482) | `8481-<car>`,`8482-<car>` | `8481` signed 16-bit bù hai, **nhiều khả năng đơn vị 0.1 A** (đỉnh thực đo `400–502` hợp lý với `In = 37 A` của Fuji `FJ01-B`, nhưng vẫn cần RnD xác minh scale & lý do Car 1 cao hơn Car 2 ~1.7×); `8482` uint16, chưa rõ scale | dòng điện & điện áp motor. File lưu giá trị thô (`current_raw`, `voltage_raw`) |
 | `0x3000`/`0x3002` Lỗi biến tần (12288/12290) | `12288-<car>`,`12290-<car>` | giả định 8 bit thấp=tổng lỗi, 8 bit cao=lỗi hiện tại (**chưa kiểm chứng**) | đếm & mã lỗi biến tần. **iot_core hiện không publish** (xem ghi chú dưới) |
 
 Mask bit `0x2120`: `RUNNING = v&0x0004`, `UP = v&0x0001`, `DOWN = v&0x0002`, `MAINTENANCE = v&0x0008`, `FAULT = v&0x0020`, `PARKING = v&0x0040`, `FIRE = v&0x0080`, `INDEPENDENT = v&0x0800`.
@@ -84,7 +84,10 @@ RUNNING:
 
 CLOSING:
     tiếp tục nhận mẫu rung "post"
-    nếu RUNNING(bit2)==1 trở lại -> gộp vào chuyến (nhãn stop_window/post -> run), quay lại RUNNING
+    nếu RUNNING(bit2)==1 trở lại:
+        - nếu đảo chiều so với phiên đang đóng HOẶC run_number đã tăng (fast-reversal / chuyến mới liên tiếp < POST_ROLL_S)
+          -> chốt phiên cũ ngay, rồi mở phiên mới như ở IDLE (bổ sung 2026-11-30)
+        - ngược lại (cùng chiều, chưa tăng run_number) -> gộp vào chuyến (nhãn stop_window/post -> run), quay lại RUNNING
     hết post-roll -> SETTLING
 
 SETTLING (tới mốc dừng + FLOOR_SETTLE_S):
@@ -273,38 +276,35 @@ Hướng trục ghi theo máy: hướng kính đứng (theo lực cáp), hướn
 
 ## 10. Hiện thực & chạy bằng uv
 
-Đã hiện thực (2026-11-10) và đồng bộ với `face_recog_app` (2026-11-17). Các file:
+Đã hiện thực (2026-11-10), đồng bộ `face_recog_app` (2026-11-17) và chuẩn hóa sang package `src/elevator_pdm/` (2026-11-25, bổ sung ghi atomic & tách chuyến fast-reversal ngày 2026-11-30). Các file tầng thu thập:
 
 | File | Vai trò |
 |---|---|
-| `socketio_client.py` | Tầng truyền dùng chung: WebSocket (RFC 6455) + Engine.IO v4 + Socket.IO v5, lớp `SocketIOClient` subscribe nhiều thiết bị, gộp delta theo sn, lưu `last_packet`, tự kết nối lại. Chỉ stdlib. |
-| `es_vs_01_ws.py` | Nhận rung VS01 qua Socket.IO (dùng lại `SocketIOClient`). |
-| `elevator_session_logger.py` | Chương trình chính: cắt rung theo phiên chạy thang theo plan này. |
-| `test_elevator_session_logger.py` | Unit test & replay hai bản ghi trong `fixtures/`. Chạy: `uv run python -m unittest test_elevator_session_logger`. |
+| `src/elevator_pdm/collector/socketio_client.py` | Tầng truyền dùng chung: WebSocket (RFC 6455) + Engine.IO v4 + Socket.IO v5, lớp `SocketIOClient` subscribe nhiều thiết bị, gộp delta theo sn, lưu `last_packet`, tự kết nối lại. Chỉ stdlib. |
+| `src/elevator_pdm/collector/es_vs_01_ws.py` | Nhận rung VS01 qua Socket.IO (dùng lại `SocketIOClient`), entry point `es-vs-01-ws`. |
+| `src/elevator_pdm/collector/session_logger.py` | Chương trình chính (`elevator-logger`): cắt rung theo phiên chạy thang theo plan này, tách fast-reversal, ghi JSON atomic (`.tmp_*.json` + `fsync` + `os.replace`) + `index.csv`. |
+| `tests/test_elevator_session_logger.py` | Unit test & replay hai bản ghi trong `fixtures/` (cùng toàn bộ 40 tests trong `tests/`). Chạy: `.venv/bin/python -m unittest discover -s tests -v`. |
 | `fixtures/conn_data_20261103.jsonl` | Bản ghi SmartCabin 2026-11-03 (~10 phút, 2 cabin, không có VS01), copy từ `face_recog_app/tests/fixtures/`. |
 | `fixtures/live_20261117_cabin_vs01.jsonl` | Bản ghi live 2026-11-17 (~10 phút, SmartCabin + VS01), mỗi dòng `{t, wall, sn, data}`. |
-| `es_vs_01.py` | (sẵn có) đọc cảm biến trực tiếp qua Modbus RTU. |
+| `src/elevator_pdm/hardware/es_vs_01.py` | Đọc/cấu hình cảm biến trực tiếp qua Modbus RTU (`es-vs-01`). |
 | `deploy/elevator-logger.service` | Unit systemd để chạy logger nền (xem "Chạy nền bằng systemd"). |
 
-Project quản lý bằng **uv** (`pyproject.toml`), **không có dependency ngoài** (toàn bộ dùng thư viện chuẩn). Thiết lập một lần:
+Project quản lý bằng **uv** (`pyproject.toml`), tầng `collector/` và `hardware/` **không có dependency ngoài** (`dependencies = []`, chỉ dùng thư viện chuẩn). Thiết lập một lần:
 
 ```bash
-uv sync          # tạo .venv + uv.lock, dùng Python hệ thống, gần như tức thì (không có dep)
+uv sync          # tạo .venv + uv.lock, dùng Python hệ thống (cài thêm --extra pdm --extra ml cho tầng phân tích)
 ```
 
 Chạy (entry points khai báo trong `[project.scripts]`):
 
 ```bash
-uv run elevator-logger                 # cắt phiên car 1 + car 2, rung VS01 vào car 1
-uv run elevator-logger --car 1 --outdir data/sessions --pre-roll 2 --post-roll 2
-uv run es-vs-01-ws                      # nhận rung qua Socket.IO iot_core
-uv run es-vs-01                         # đọc cảm biến trực tiếp qua Modbus RTU
+.venv/bin/elevator-logger                 # cắt phiên car 1 + car 2, rung VS01 vào car 1
+.venv/bin/elevator-logger --car 1 --outdir data/sessions --pre-roll 2 --post-roll 2
+.venv/bin/es-vs-01-ws                     # nhận rung qua Socket.IO iot_core
+.venv/bin/es-vs-01                        # đọc cảm biến trực tiếp qua Modbus RTU
 
 # từ máy khác trong LAN (orangepi.local có mDNS):
-uv run elevator-logger --url https://orangepi.local --insecure
-
-# hoặc chạy thẳng file:
-uv run python elevator_session_logger.py
+.venv/bin/elevator-logger --url https://orangepi.local --insecure
 ```
 
 Tham số chính của `elevator-logger`: `--car` (một hoặc nhiều cabin, mặc định `1 2`), `--vib-car` (mặc định `1`), `--nguong-chay` (mm/s, mặc định `0.0`), `--min-duration` (s), `--pre-roll`/`--post-roll` (s), `--start-window-max` (s), `--floor-settle` (s), `--floor-min`/`--floor-max`, `--outdir`, `--url`/`--insecure`.
