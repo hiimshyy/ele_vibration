@@ -46,6 +46,10 @@
     "temp_warn_c": 65.0,
     "temp_crit_c": 75.0,
     "vib_v_warn_mm_s": 4.5,
-    "vib_v_crit_mm_s": 7.1
+    "vib_v_crit_mm_s": 7.1,
+    "current_max_warn_raw": 380.0,
+    "current_max_crit_raw": 460.0,
+    "current_mean_warn_raw": 240.0,
+    "current_mean_crit_raw": 310.0
   }
 }

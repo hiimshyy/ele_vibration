@@ -256,6 +256,49 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         self.assertTrue(any(e.metric_name == "vib_a_max" for e in evs_v))
         self.assertTrue(any(e.metric_name == "vib_v_max" for e in evs_v))
 
+    def test_heavy_load_current_gating_avoids_rush_hour_false_warnings(self):
+        """Dòng giờ cao điểm sát p99 hoặc dưới sàn định mức không gây WARNING/CRITICAL giả."""
+        trips = []
+        # 90 chuyến nhẹ (~120) + 10 chuyến giờ cao điểm (~210) -> med~120, p99~210
+        for i in range(100):
+            c_max = 210.0 if i >= 90 else 115.0 + (i % 5) * 3.0
+            c_mean = 120.0 if i >= 90 else 55.0 + (i % 5) * 2.0
+            trips.append(
+                _make_feature(
+                    i,
+                    car=2,
+                    current_max_abs=c_max,
+                    current_mean_abs=c_mean,
+                ).to_dict()
+            )
+        baselines = fit_baselines(trips, min_route_samples=20, min_sensor_samples=10)
+        cfg = {
+            "thresholds": {
+                "current_max_warn_raw": 380.0,
+                "current_max_crit_raw": 460.0,
+                "current_mean_warn_raw": 240.0,
+                "current_mean_crit_raw": 310.0,
+            }
+        }
+        ctx = EvaluationContext(baselines=baselines, config=cfg, min_route_samples=20)
+        det = StatisticalDetector()
+
+        # 1. Chuyến vượt p99 rất nhẹ (218 vs p99=210) -> không báo giả
+        barely_over = _make_feature(401, car=2, current_max_abs=218.0, current_mean_abs=125.0).to_dict()
+        self.assertEqual(det.evaluate_trip(barely_over, ctx), [])
+
+        # 2. Chuyến giờ cao điểm đầy khách (310 vs p99=210, dưới sàn 380) -> chỉ INFO, không kéo tụt health
+        rush_hour = _make_feature(402, car=2, current_max_abs=310.0, current_mean_abs=185.0).to_dict()
+        evs_r = det.evaluate_trip(rush_hour, ctx)
+        self.assertTrue(len(evs_r) >= 1)
+        self.assertTrue(all(e.severity == "INFO" for e in evs_r))
+
+        # 3. Đỉnh dòng cực đoan (490 vs p99=210, vượt sàn crit 460) -> bắt CRITICAL
+        extreme = _make_feature(403, car=2, current_max_abs=490.0, current_mean_abs=330.0).to_dict()
+        evs_x = det.evaluate_trip(extreme, ctx)
+        self.assertTrue(any(e.metric_name == "current_max_abs" and e.severity == "CRITICAL" for e in evs_x))
+        self.assertTrue(any(e.metric_name == "current_mean_abs" and e.severity == "CRITICAL" for e in evs_x))
+
 
 class TestDriftAndEngineIntegration(unittest.TestCase):
     def test_ewma_drift_and_peer_comparison(self):

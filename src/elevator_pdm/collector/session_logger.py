@@ -420,6 +420,10 @@ class SessionManager:
             if self.state == SETTLING and is_moving:
                 # chuyến mới bắt đầu trước khi hết thời gian chờ tầng: chốt phiên cũ trước
                 self._finalize(self.stop_dt)
+            elif self.state == CLOSING and is_moving and self._is_new_trip_in_closing(ctrl):
+                # Đảo chiều nhanh hoặc bộ đếm chuyến đã tăng trong cửa sổ post-roll:
+                # chốt phiên cũ tại mốc dừng để không gộp 2 chuyến liên tiếp thành 1.
+                self._finalize(self.stop_dt)
 
             if self.state == IDLE:
                 if is_moving:
@@ -597,6 +601,21 @@ class SessionManager:
             for v in s["vibration"]:
                 if v["phase"] == "run" and v["t_ms"] > self.last_running_ms:
                     v["phase"] = "stop_window"
+
+    def _is_new_trip_in_closing(self, ctrl) -> bool:
+        """Nhận diện chuyến mới bắt đầu ngay trong pha CLOSING (đảo chiều hoặc tăng run_number)."""
+        s = self.session
+        if s is None:
+            return False
+        prev_dir = s.get("direction")
+        new_dir = ctrl.get("dir")
+        if prev_dir in ("up", "down") and new_dir in ("up", "down") and new_dir != prev_dir:
+            return True
+        prev_rn = s.get("run_number")
+        new_rn = ctrl.get("run_number")
+        if prev_rn is not None and new_rn is not None and new_rn > prev_rn:
+            return True
+        return False
 
     def _resume(self):
         s = self.session

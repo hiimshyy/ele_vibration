@@ -85,9 +85,34 @@ class StatisticalDetector:
             )
 
         # ---- 1. Kênh Controller: Dòng điện đỉnh & trung bình (một phía dương) ----
-        for metric, eps, min_delta, label in (
-            ("current_max_abs", 15.0, 55.0, "Dòng điện đỉnh (8481 raw)"),
-            ("current_mean_abs", 12.0, 45.0, "Dòng điện trung bình (8481 raw)"),
+        # Phân phối dòng điện thang máy lệch phải mạnh vào giờ cao điểm (đầy khách) so với nền
+        # trung vị (1-2 khách). Yêu cầu vượt p99 thêm biên thực tế để tránh báo giả sát p99,
+        # và phân tầng INFO / WARNING / CRITICAL khi chưa có chuẩn hóa số hành khách.
+        thresholds = ctx.config.get("thresholds") or {}
+        load_unnormalized = trip.get("passenger_count_ext") is None
+        for metric, eps, min_delta, p99_m, warn_m, crit_m, warn_key, crit_key, label in (
+            (
+                "current_max_abs",
+                15.0,
+                60.0,
+                25.0,
+                80.0,
+                130.0,
+                "current_max_warn_raw",
+                "current_max_crit_raw",
+                "Dòng điện đỉnh (8481 raw)",
+            ),
+            (
+                "current_mean_abs",
+                12.0,
+                50.0,
+                20.0,
+                65.0,
+                110.0,
+                "current_mean_warn_raw",
+                "current_mean_crit_raw",
+                "Dòng điện trung bình (8481 raw)",
+            ),
         ):
             raw_v = trip.get(metric)
             if raw_v is None:
@@ -100,8 +125,19 @@ class StatisticalDetector:
                 continue
             z = modified_z_score(val, bs.median, bs.mad, eps)
             p99_gate = bs.p99 if bs.p99 is not None else bs.median
-            if val - bs.median >= min_delta and val > p99_gate and z >= 4.0:
-                sev = "CRITICAL" if (z >= 6.5 and val > p99_gate + min_delta * 0.6) else "WARNING"
+            info_gate = p99_gate + max(p99_m, 0.12 * p99_gate)
+            if val - bs.median >= min_delta and val >= info_gate and z >= 4.0:
+                warn_gate = p99_gate + max(warn_m, 0.30 * p99_gate)
+                crit_gate = p99_gate + max(crit_m, 0.50 * p99_gate)
+                warn_floor = float(thresholds.get(warn_key, 0.0))
+                crit_floor = float(thresholds.get(crit_key, 0.0))
+                if val >= crit_gate and z >= 8.0 and val >= crit_floor:
+                    sev = "CRITICAL"
+                elif val >= warn_gate and z >= 5.5 and val >= warn_floor:
+                    sev = "WARNING"
+                else:
+                    sev = "INFO" if load_unnormalized else "WARNING"
+                load_note = " (tải cao đơn lẻ, chưa chuẩn hóa số khách)" if sev == "INFO" else ""
                 emit(
                     "controller",
                     sev,
@@ -110,7 +146,8 @@ class StatisticalDetector:
                     val,
                     bs,
                     f"Car {car} {label} tăng bất thường ({val:.1f} vs nền {bs.median:.1f}, "
-                    f"p99={p99_gate:.1f}, z={z:.2f}) ở {bs.regime_key}.",
+                    f"p99={p99_gate:.1f}, z={z:.2f}) ở {bs.regime_key}{load_note}.",
+                    {"load_unnormalized": load_unnormalized},
                 )
 
         # ---- 2. Kênh Controller: Thời gian chuyến kéo dài (có bù độ bất định iot_core) ----
