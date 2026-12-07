@@ -59,11 +59,35 @@ class EvaluationContext:
     config: dict[str, Any] = field(default_factory=dict)
     min_route_samples: int = 20
     min_span_samples: int = 5
+    min_vibration_route_samples: int = 10
+    min_vibration_span_samples: int = 10
+    min_sensor_samples: int = 10
 
     @property
     def thresholds(self) -> dict[str, float]:
+        """Tương thích ngược với cấu hình ngưỡng phẳng của các bản trước."""
         raw = self.config.get("thresholds") or {}
-        return {k: float(v) for k, v in raw.items()}
+        return {k: float(v) for k, v in raw.items() if isinstance(v, (int, float))}
+
+    def threshold(self, group: str, key: str, default: float) -> float:
+        """Đọc một ngưỡng phân nhóm, vẫn chấp nhận khóa phẳng của cấu hình cũ."""
+        raw = self.config.get("thresholds") or {}
+        section = raw.get(group)
+        if isinstance(section, dict) and key in section:
+            return float(section[key])
+        if key in raw and isinstance(raw[key], (int, float)):
+            return float(raw[key])
+        return float(default)
+
+    def metric_thresholds(self, metric_name: str) -> dict[str, Any]:
+        """Trả về cấu hình detector thống kê của một đặc trưng."""
+        raw = self.config.get("thresholds") or {}
+        statistical = raw.get("statistical")
+        if isinstance(statistical, dict):
+            values = statistical.get(metric_name)
+            if isinstance(values, dict):
+                return values
+        return {}
 
     def get_baseline(
         self,
@@ -85,7 +109,7 @@ class EvaluationContext:
         floors_traveled: Optional[int],
         metric_name: str,
     ) -> Optional[BaselineStat]:
-        """Ưu tiên baseline tuyến chính xác (floor_from -> floor_to), fallback về span số tầng."""
+        """Ưu tiên baseline tuyến chính xác (floor_from -> floor_to), fallback span."""
         if direction not in ("up", "down"):
             return None
         if floor_from is not None and floor_to is not None:
@@ -100,6 +124,35 @@ class EvaluationContext:
                 return span
         return None
 
+    def lookup_vibration_baseline(
+        self,
+        car: int,
+        epoch_id: Optional[str],
+        direction: Optional[str],
+        floor_from: Optional[int],
+        floor_to: Optional[int],
+        floors_traveled: Optional[int],
+        metric_name: str,
+    ) -> Optional[BaselineStat]:
+        """Tách nền rung theo epoch, hướng và tuyến, rồi fallback span/epoch."""
+        if not epoch_id or direction not in ("up", "down"):
+            return None
+        epoch = str(epoch_id)
+        if floor_from is not None and floor_to is not None:
+            route_key = f"vib_route:{direction}:{floor_from}->{floor_to}"
+            exact = self.get_baseline("vibration", car, route_key, metric_name, epoch)
+            if exact is not None and exact.sample_count >= self.min_vibration_route_samples:
+                return exact
+        if floors_traveled is not None and floors_traveled >= 1:
+            span_key = f"vib_span:{direction}:{floors_traveled}"
+            span = self.get_baseline("vibration", car, span_key, metric_name, epoch)
+            if span is not None and span.sample_count >= self.min_vibration_span_samples:
+                return span
+        fallback = self.get_baseline("vibration", car, f"vib_epoch:{epoch}", metric_name, epoch)
+        if fallback is not None and fallback.sample_count >= self.min_sensor_samples:
+            return fallback
+        return None
+
 
 class BaseDetector(Protocol):
     """Giao diện chuẩn cho detector (thống kê, quy tắc vật lý hoặc ML/scikit-learn)."""
@@ -107,18 +160,10 @@ class BaseDetector(Protocol):
     name: str
     channel: str
 
-    def evaluate_trip(
-        self,
-        trip: dict[str, Any],
-        ctx: EvaluationContext,
-    ) -> list[AnomalyEvent]:
+    def evaluate_trip(self, trip: dict[str, Any], ctx: EvaluationContext) -> list[AnomalyEvent]:
         """Đánh giá một chuyến chạy và trả về danh sách sự kiện bất thường (nếu có)."""
         ...
 
-    def evaluate_daily(
-        self,
-        day_stats: DailyStats,
-        ctx: EvaluationContext,
-    ) -> list[AnomalyEvent]:
+    def evaluate_daily(self, day_stats: DailyStats, ctx: EvaluationContext) -> list[AnomalyEvent]:
         """Đánh giá tổng hợp theo ngày (mặc định có thể trả danh sách rỗng)."""
         ...

@@ -95,6 +95,7 @@ class AnomalyEvent:
     expected_value: Optional[float]
     message: str
     context: dict[str, Any] = field(default_factory=dict)
+    created_at: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
