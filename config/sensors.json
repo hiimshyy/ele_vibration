@@ -19,7 +19,8 @@
     "min_vibration_span_samples": 20,
     "min_ctrl_run_samples": 2,
     "frozen_after_fit": true,
-    "freeze_min_controller_baselines": 5
+    "freeze_min_controller_groups": 5,
+    "bootstrap_exclusion_z": 3.5
   },
   "thresholds": {
     "rules": {
@@ -41,7 +42,8 @@
     },
     "candidate": {
       "confirm_distinct_trips": 3,
-      "window_hours": 24.0
+      "window_hours": 24.0,
+      "critical_direct_min_samples": 20
     }
   }
 }
