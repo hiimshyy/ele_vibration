@@ -673,32 +673,41 @@ class SqliteStore:
         self,
         car: Optional[int] = None,
         limit: int = 10,
+        dispersion_threshold: float = 0.10,
     ) -> list[dict[str, Any]]:
+        """Tổng hợp tuyến sạch kèm dispersion của baseline dòng theo tuyến."""
         where = "WHERE is_baseline_eligible = 1"
         params: list[Any] = []
         if car is not None:
             where += " AND car = ?"
             params.append(car)
-        params.append(limit)
+        params.extend([float(dispersion_threshold), limit])
         sql = f"""
-        SELECT
-            car,
-            direction,
-            floor_from,
-            floor_to,
-            COUNT(*) AS trip_count,
-            ROUND(AVG(duration_s), 2) AS avg_duration_s,
-            ROUND(AVG(current_max_abs), 1) AS avg_current_max_abs,
-            MAX(current_max_abs) AS max_current_max_abs,
-            ROUND(AVG(speed_max), 1) AS avg_speed_max
-        FROM trip_features
-        {where}
-        GROUP BY car, direction, floor_from, floor_to
-        ORDER BY trip_count DESC
+        WITH route_rows AS (
+            SELECT car, direction, floor_from, floor_to,
+                   COUNT(*) AS trip_count,
+                   COUNT(DISTINCT day_local) AS clean_trip_days,
+                   ROUND(COUNT(*) * 1.0 / NULLIF(COUNT(DISTINCT day_local), 0), 2) AS clean_trips_per_active_day,
+                   ROUND(AVG(duration_s), 2) AS avg_duration_s,
+                   ROUND(AVG(current_max_abs), 1) AS avg_current_max_abs,
+                   MAX(current_max_abs) AS max_current_max_abs,
+                   ROUND(AVG(speed_max), 1) AS avg_speed_max
+            FROM trip_features {where}
+            GROUP BY car, direction, floor_from, floor_to
+        )
+        SELECT r.*, b.sample_count AS baseline_sample_count,
+               b.median AS current_max_abs_median, b.mad AS current_max_abs_mad,
+               CASE WHEN b.median IS NULL OR b.median = 0 THEN NULL ELSE ROUND(b.mad / b.median, 4) END AS dispersion_rel,
+               CASE WHEN b.sample_count IS NULL OR b.median IS NULL OR b.median = 0 THEN NULL
+                    WHEN b.mad / b.median > ? THEN 1 ELSE 0 END AS baseline_phan_tan
+        FROM route_rows r
+        LEFT JOIN baselines b ON b.channel = 'controller' AND b.car = r.car
+          AND b.regime_key = ('route:' || r.direction || ':' || r.floor_from || '->' || r.floor_to)
+          AND b.sensor_epoch_id IS NULL AND b.metric_name = 'current_max_abs'
+        ORDER BY r.trip_count DESC, r.car ASC, r.direction ASC, r.floor_from ASC, r.floor_to ASC
         LIMIT ?
         """
-        cur = self.conn.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
     def get_trip(self, session_key: str) -> Optional[dict[str, Any]]:
         cur = self.conn.execute(
