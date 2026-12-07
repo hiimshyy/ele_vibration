@@ -83,10 +83,13 @@ def fit_baselines(
                 value = trip.get(metric)
                 if value is None:
                     continue
+                numeric_value = float(value)
+                if metric == "duration_s":
+                    numeric_value = max(0.0, numeric_value - float(trip.get("stop_uncertainty_s") or 0.0))
                 if route_key:
-                    buckets[("controller", car, route_key, None, metric)].append(float(value))
+                    buckets[("controller", car, route_key, None, metric)].append(numeric_value)
                 if span_key:
-                    buckets[("controller", car, span_key, None, metric)].append(float(value))
+                    buckets[("controller", car, span_key, None, metric)].append(numeric_value)
 
         epoch_id = trip.get("sensor_epoch_id")
         if not epoch_id:

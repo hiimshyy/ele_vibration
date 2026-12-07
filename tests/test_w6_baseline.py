@@ -9,6 +9,7 @@ from elevator_pdm.anomaly.base import EvaluationContext
 from elevator_pdm.anomaly.baseline import fit_baselines
 from elevator_pdm.anomaly.engine import AnomalyEngine
 from elevator_pdm.anomaly.rules import RuleBasedDetector
+from elevator_pdm.anomaly.statistical import StatisticalDetector
 from elevator_pdm.features.schema import AnomalyEvent, SensorMountEpoch, TripFeature, load_sensor_config
 from elevator_pdm.store.sqlite_store import SqliteStore
 
@@ -125,6 +126,46 @@ class TestW6Baseline(unittest.TestCase):
                 self.assertTrue(store.record_candidate(event, 3, 24.0))
                 late = AnomalyEvent(trips[6].session_key, 1, (start + timedelta(days=3)).isoformat(), "statistical_mad", "controller", "WARNING", 3.2, "speed_max", 900.0, 1500.0, "x", {"regime_key": "route:up:1->5"})
                 self.assertFalse(store.record_candidate(late, 3, 24.0))
+
+    def test_v02_candidate_requires_gap_and_distinct_run_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._store(Path(tmp) / "pdm.db") as store:
+                trips = [make_trip(200 + index) for index in range(5)]
+                trips[1].run_number = trips[0].run_number
+                store.insert_trip_features(trips)
+                start = datetime(2026, 12, 7, 8, tzinfo=timezone.utc)
+                def event(index, minutes):
+                    return AnomalyEvent(trips[index].session_key, 1, (start + timedelta(minutes=minutes)).isoformat(), "statistical_mad", "controller", "WARNING", 3.2, "current_max_abs", 250.0, 200.0, "x", {"regime_key": "route:up:1->5"})
+                self.assertFalse(store.record_candidate(event(0, 0), 3, 24.0, 60.0))
+                self.assertFalse(store.record_candidate(event(1, 61), 3, 24.0, 60.0))  # run_number trùng
+                self.assertFalse(store.record_candidate(event(2, 30), 3, 24.0, 60.0))  # chưa đủ 60 phút
+                self.assertFalse(store.record_candidate(event(2, 61), 3, 24.0, 60.0))
+                self.assertTrue(store.record_candidate(event(3, 121), 3, 24.0, 60.0))
+                self.assertFalse(store.record_candidate(event(4, 181), 3, 24.0, 60.0))
+
+    def test_v02_duration_baseline_uses_stop_uncertainty_compensation(self):
+        baseline_trips = []
+        for index in range(20):
+            trip = make_trip(index)
+            trip.duration_s = 18.0 + (index % 2) * 0.2
+            trip.stop_uncertainty_s = 2.0
+            baseline_trips.append(trip.to_dict())
+        base = CONFIG["baseline"]
+        baselines = fit_baselines(
+            baseline_trips, min_route_samples=base["min_route_samples"],
+            min_span_samples=base["min_span_samples"], min_sensor_samples=base["min_sensor_samples"],
+            min_vibration_route_samples=base["min_vibration_route_samples"],
+            min_vibration_span_samples=base["min_vibration_span_samples"],
+        )
+        duration = next(value for value in baselines.values() if value.metric_name == "duration_s" and value.regime_key.startswith("route:"))
+        self.assertAlmostEqual(duration.median, 16.1, places=3)
+        anomalous = make_trip(100).to_dict()
+        anomalous["duration_s"] = 24.0
+        anomalous["stop_uncertainty_s"] = 2.0
+        events = StatisticalDetector().evaluate_trip(anomalous, _context(baselines))
+        event = next(item for item in events if item.metric_name == "duration_s")
+        self.assertEqual(event.observed_value, 22.0)
+        self.assertEqual(event.expected_value, duration.median)
 
     def test_h3_incremental_and_rebuild_replay_same_frozen_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
