@@ -386,7 +386,13 @@ class SqliteStore:
             return parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
-    def record_candidate(self, event: AnomalyEvent, required_hits: int, window_hours: float) -> bool:
+    def record_candidate(
+        self,
+        event: AnomalyEvent,
+        required_hits: int,
+        window_hours: float,
+        min_gap_minutes: float = 0.0,
+    ) -> bool:
         """Ghi hit ứng viên trong cửa sổ thời gian; sau confirm mở được episode mới."""
         if not event.session_key:
             return True
@@ -398,10 +404,30 @@ class SqliteStore:
         now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         required = max(1, int(required_hits))
         window_s = max(0.0, float(window_hours)) * 3600.0
+        min_gap_s = max(0.0, float(min_gap_minutes)) * 60.0
+        current_trip = self.conn.execute(
+            "SELECT run_number FROM trip_features WHERE session_key = ?", (event.session_key,)
+        ).fetchone()
+        if current_trip is None:
+            raise KeyError(f"Không tìm thấy trip của candidate: {event.session_key}")
+        current_run = current_trip["run_number"]
         with self.conn:
             row = self.conn.execute(
                 "SELECT first_detected_at, last_detected_at, status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
             ).fetchone()
+            if row is not None:
+                last_hit = self.conn.execute(
+                    "SELECT h.detected_at, t.run_number FROM candidate_hits h "
+                    "JOIN trip_features t ON t.session_key = h.session_key "
+                    "WHERE h.candidate_key = ? ORDER BY h.detected_at DESC LIMIT 1",
+                    (candidate_key,),
+                ).fetchone()
+                if last_hit is not None:
+                    if current_run is not None and current_run == last_hit["run_number"]:
+                        return False
+                    gap_s = abs((self._candidate_detected_at(event.detected_at) - self._candidate_detected_at(last_hit["detected_at"])).total_seconds())
+                    if gap_s < min_gap_s:
+                        return False
             reset = row is not None and str(row["status"]) == "CONFIRMED"
             if row is not None and not reset and window_s > 0.0:
                 elapsed = abs((self._candidate_detected_at(event.detected_at) - self._candidate_detected_at(row["first_detected_at"])).total_seconds())

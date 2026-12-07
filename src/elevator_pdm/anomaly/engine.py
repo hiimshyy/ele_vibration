@@ -153,12 +153,13 @@ class AnomalyEngine:
         candidate = thresholds.get("candidate") or {}
         required = max(1, int(candidate.get("confirm_distinct_trips", 3)))
         window_hours = float(candidate.get("window_hours", 24.0))
+        min_gap_minutes = float(candidate.get("min_gap_minutes", 60.0))
         confirmed: list[AnomalyEvent] = []
         for event in events:
             if not self._needs_confirmation(event, config):
                 confirmed.append(event)
                 continue
-            if store.record_candidate(event, required, window_hours):
+            if store.record_candidate(event, required, window_hours, min_gap_minutes):
                 event.context = dict(event.context)
                 event.context["confirmation_required"] = required
                 event.context["confirmation_status"] = "CONFIRMED"

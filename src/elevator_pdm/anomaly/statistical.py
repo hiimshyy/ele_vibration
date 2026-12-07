@@ -112,12 +112,13 @@ class StatisticalDetector:
                 effective = duration_value - stop_unc
                 z = modified_z_score(effective, baseline.median, baseline.mad, float(cfg["eps"]))
                 p99 = baseline.p99 if baseline.p99 is not None else baseline.median
-                above_p99 = not bool(cfg["p99_gate"]) or duration_value > p99
+                above_p99 = not bool(cfg["p99_gate"]) or effective > p99
                 if effective - baseline.median >= float(cfg["min_delta"]) and above_p99 and z >= float(cfg["warn_z"]):
                     severity = "CRITICAL" if z >= float(cfg["critical_z"]) else "WARNING"
-                    emit("controller", severity, z, "duration_s", duration_value, baseline,
-                         f"Car {car} thời gian chuyến kéo dài ({duration_value:.1f}s vs nền {baseline.median:.1f}s, stop_unc={stop_unc:.1f}s, z={z:.2f}) ở {baseline.regime_key}.",
-                         {"stop_uncertainty_s": stop_unc, "start_uncertainty_s": start_unc})
+                    emit("controller", severity, z, "duration_s", effective, baseline,
+                         f"Car {car} thời lượng hiệu dụng kéo dài ({effective:.1f}s, raw={duration_value:.1f}s, "
+                         f"nền hiệu dụng {baseline.median:.1f}s, stop_unc={stop_unc:.1f}s, z={z:.2f}) ở {baseline.regime_key}.",
+                         {"duration_raw_s": duration_value, "stop_uncertainty_s": stop_unc, "start_uncertainty_s": start_unc})
 
         speed = trip.get("speed_max")
         cfg = self._metric_config(ctx, "speed_max", {

@@ -43,6 +43,7 @@
     "candidate": {
       "confirm_distinct_trips": 3,
       "window_hours": 24.0,
+      "min_gap_minutes": 60.0,
       "critical_direct_min_samples": 20
     }
   }
