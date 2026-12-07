@@ -5,7 +5,7 @@
       "epoch_id": "car1_vs01_junction_box_v1",
       "car": 1,
       "sensor_sn": "VS01",
-      "valid_from_local": "1970-01-01T00:00:00",
+      "valid_from_local": "2026-11-17T00:00:00",
       "location": "Hộp đầu nối điện / vỏ bảo vệ máy kéo car 1",
       "axis_orientation": "chưa ghi",
       "notes": "Vị trí lắp tạm ban đầu trên vỏ/hộp đầu nối; biên độ rung thấp (~0.2-0.3 mm/s), không dùng chung baseline sau khi dời lên thân chịu lực."
@@ -13,12 +13,13 @@
   ],
   "baseline": {
     "min_route_samples": 20,
-    "min_span_samples": 5,
+    "min_span_samples": 20,
     "min_sensor_samples": 10,
-    "min_vibration_route_samples": 10,
-    "min_vibration_span_samples": 10,
+    "min_vibration_route_samples": 20,
+    "min_vibration_span_samples": 20,
     "min_ctrl_run_samples": 2,
-    "frozen_after_fit": true
+    "frozen_after_fit": true,
+    "freeze_min_controller_baselines": 5
   },
   "thresholds": {
     "rules": {
@@ -39,7 +40,8 @@
       "vib_v_max": {"eps": 0.1, "min_delta": 0.3, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true}
     },
     "candidate": {
-      "confirm_distinct_trips": 3
+      "confirm_distinct_trips": 3,
+      "window_hours": 24.0
     }
   }
 }
