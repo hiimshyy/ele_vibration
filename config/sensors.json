@@ -32,7 +32,7 @@
     "statistical": {
       "current_max_abs": {"eps": 8.0, "min_delta": 35.0, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true},
       "current_mean_abs": {"eps": 6.0, "min_delta": 25.0, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true},
-      "duration_s": {"eps": 1.0, "min_delta": 3.0, "warn_z": 3.0, "critical_z": 5.0, "start_uncertainty_max_s": 10.0, "p99_gate": true},
+      "duration_s": {"eps": 0.5, "min_delta": 2.0, "warn_z": 3.0, "critical_z": 5.0, "start_uncertainty_max_s": 10.0, "p99_gate": true},
       "speed_max": {"eps": 40.0, "min_delta": 150.0, "warn_z": 3.0, "critical_z": 5.0, "min_floors": 2},
       "temp_mean": {"eps": 1.5, "min_delta": 5.0, "warn_z": 4.0, "critical_z": 6.5},
       "vib_a_max": {"eps": 0.1, "min_delta": 0.3, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true},

@@ -4,10 +4,12 @@
 from elevator_pdm.anomaly.base import EvaluationContext
 from elevator_pdm.anomaly.baseline import fit_baselines
 from elevator_pdm.anomaly.statistical import StatisticalDetector
-from test_w6_baseline import CONFIG, make_trip
+from elevator_pdm.features.schema import load_sensor_config
+from test_w6_baseline import make_trip
 
 
 def main():
+    config, _epochs = load_sensor_config("config/sensors.json")
     baseline_trips = []
     for index in range(30):
         trip = make_trip(
@@ -35,7 +37,16 @@ def main():
         min_vibration_route_samples=10,
         min_vibration_span_samples=5,
     )
-    after = EvaluationContext(baselines=baselines, config=CONFIG, **CONFIG["baseline"])
+    base = config["baseline"]
+    after = EvaluationContext(
+        baselines=baselines,
+        config=config,
+        min_route_samples=int(base["min_route_samples"]),
+        min_span_samples=int(base["min_span_samples"]),
+        min_sensor_samples=int(base["min_sensor_samples"]),
+        min_vibration_route_samples=int(base["min_vibration_route_samples"]),
+        min_vibration_span_samples=int(base["min_vibration_span_samples"]),
+    )
     detector = StatisticalDetector()
     cases = (
         ("current +30%", lambda row: row.update(current_max_abs=row["current_max_abs"] * 1.3, current_mean_abs=row["current_mean_abs"] * 1.3)),
