@@ -126,7 +126,11 @@ class AnomalyEngine:
     @classmethod
     def _merge_frozen_groups(cls, existing: dict[str, Any], learned: dict[str, Any]) -> dict[str, Any]:
         """Giữ nguyên group đã đủ mẫu; bổ sung group mới đủ mẫu ở lượt hiện tại."""
-        frozen_groups = {cls._baseline_group(stat) for stat in existing.values()}
+        frozen_groups = {
+            cls._baseline_group(stat)
+            for stat in existing.values()
+            if not (stat.channel == "controller" and stat.regime_key.startswith("span:"))
+        }
         merged = dict(existing)
         for key, stat in learned.items():
             if cls._baseline_group(stat) not in frozen_groups:

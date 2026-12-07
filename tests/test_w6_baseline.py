@@ -196,6 +196,19 @@ class TestW6Baseline(unittest.TestCase):
         epoch = CONFIG["sensor_mount_epochs"][0]
         self.assertEqual(epoch["valid_from_local"], "2026-11-17T00:00:00")
 
+    def test_r_m1_span_baseline_is_not_used_for_statistical_alerts(self):
+        trips = []
+        for index in range(20):
+            trips.append(make_trip(index, floor_from=index % 5, floor_to=(index % 5) + 2).to_dict())
+        base = CONFIG["baseline"]
+        baselines = fit_baselines(
+            trips, min_route_samples=base["min_route_samples"], min_span_samples=base["min_span_samples"],
+            min_sensor_samples=base["min_sensor_samples"], min_vibration_route_samples=base["min_vibration_route_samples"],
+            min_vibration_span_samples=base["min_vibration_span_samples"],
+        )
+        self.assertTrue(any(item.regime_key.startswith("span:") for item in baselines.values()))
+        self.assertIsNone(_context(baselines).lookup_controller_baseline(1, "up", 0, 2, 2, "current_max_abs"))
+
     def test_r_h2_critical_span_requires_confirmation(self):
         span_event = AnomalyEvent("x", 1, "2026-12-07T00:00:00", "statistical_mad", "controller", "CRITICAL", 8.0, "current_max_abs", 300.0, 200.0, "x", {"regime_key": "span:down:2", "baseline_n": 20})
         route_event = AnomalyEvent("y", 1, "2026-12-07T00:00:00", "statistical_mad", "controller", "CRITICAL", 8.0, "current_max_abs", 300.0, 200.0, "x", {"regime_key": "route:down:3->1", "baseline_n": 20})
