@@ -57,7 +57,14 @@ def _context(baselines):
 class TestW6Baseline(unittest.TestCase):
     def _store(self, path):
         store = SqliteStore(path)
-        store.sync_mount_epochs([SensorMountEpoch("car1_vs01_junction_box_v1", 1, "VS01", "2026-11-17T00:00:00", "Vỏ")])
+        store.sync_mount_epochs([
+            SensorMountEpoch(
+                str(item["epoch_id"]), int(item["car"]), str(item["sensor_sn"]),
+                str(item["valid_from_local"]), str(item.get("location", "")),
+                str(item.get("axis_orientation", "")), str(item.get("notes", "")),
+            )
+            for item in CONFIG["sensor_mount_epochs"]
+        ])
         return store
 
     def test_vibration_uses_direction_route_with_real_config(self):
@@ -184,17 +191,18 @@ class TestW6Baseline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self._store(Path(tmp) / "pdm.db") as store:
                 stale = make_trip(1)
+                stale.sensor_epoch_id = "car1_vs01_nde_bearing_hub_v2"
                 stale.start_local = "2026-11-03T10:00:00.000"
                 store.insert_trip_features([stale])
                 changed = store.reconcile_sensor_epochs(CONFIG["sensor_mount_epochs"])
                 self.assertEqual(changed, 1)
-                self.assertIsNone(store.list_all_trips()[0]["sensor_epoch_id"])
+                self.assertEqual(store.list_all_trips()[0]["sensor_epoch_id"], "car1_vs01_junction_box_v1")
 
     def test_m1_and_m4_production_configuration(self):
         self.assertGreaterEqual(CONFIG["baseline"]["min_span_samples"], 20)
         self.assertGreaterEqual(CONFIG["baseline"]["min_vibration_span_samples"], 20)
         epoch = CONFIG["sensor_mount_epochs"][0]
-        self.assertEqual(epoch["valid_from_local"], "2026-11-17T00:00:00")
+        self.assertEqual(epoch["valid_from_local"], "1970-01-01T00:00:00")
 
     def test_r_m1_span_baseline_is_not_used_for_statistical_alerts(self):
         trips = []

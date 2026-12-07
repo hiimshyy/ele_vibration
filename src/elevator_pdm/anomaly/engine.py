@@ -12,7 +12,7 @@ from elevator_pdm.anomaly.baseline import fit_baselines
 from elevator_pdm.anomaly.drift import compute_daily_health_and_drift
 from elevator_pdm.anomaly.rules import RuleBasedDetector
 from elevator_pdm.anomaly.statistical import StatisticalDetector, modified_z_score
-from elevator_pdm.features.schema import AnomalyEvent
+from elevator_pdm.features.schema import AnomalyEvent, SensorMountEpoch
 from elevator_pdm.store.sqlite_store import SqliteStore
 
 
@@ -179,6 +179,16 @@ class AnomalyEngine:
         """
         started = time.monotonic()
         cfg = config or {}
+        config_epochs = [
+            SensorMountEpoch(
+                epoch_id=str(item["epoch_id"]), car=int(item["car"]),
+                sensor_sn=str(item["sensor_sn"]), valid_from_local=str(item["valid_from_local"]),
+                location=str(item.get("location", "")), axis_orientation=str(item.get("axis_orientation", "")),
+                notes=str(item.get("notes", "")),
+            )
+            for item in (cfg.get("sensor_mount_epochs") or [])
+        ]
+        store.sync_mount_epochs(config_epochs)
         store.reconcile_sensor_epochs(cfg.get("sensor_mount_epochs") or [])
         trips = store.list_all_trips()
         meta = store.get_meta()

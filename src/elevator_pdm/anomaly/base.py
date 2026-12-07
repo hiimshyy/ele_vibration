@@ -147,7 +147,8 @@ class EvaluationContext:
         if floors_traveled is not None and floors_traveled >= 1:
             span_key = f"vib_span:{direction}:{floors_traveled}"
             span = self.get_baseline("vibration", car, span_key, metric_name, epoch)
-            if span is not None and span.sample_count >= self.min_vibration_span_samples:
+            allow_span = bool((self.config.get("baseline") or {}).get("allow_span_statistical_alerts", False))
+            if allow_span and span is not None and span.sample_count >= self.min_vibration_span_samples:
                 return span
         fallback = self.get_baseline("vibration", car, f"vib_epoch:{epoch}", metric_name, epoch)
         if fallback is not None and fallback.sample_count >= self.min_sensor_samples:

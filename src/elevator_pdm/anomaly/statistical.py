@@ -89,6 +89,7 @@ class StatisticalDetector:
         # trung vị (1-2 khách). Yêu cầu vượt p99 thêm biên thực tế để tránh báo giả sát p99,
         # và phân tầng INFO / WARNING / CRITICAL khi chưa có chuẩn hóa số hành khách.
         thresholds = ctx.config.get("thresholds") or {}
+        rules_thresholds = thresholds.get("rules") if isinstance(thresholds.get("rules"), dict) else thresholds
         load_unnormalized = trip.get("passenger_count_ext") is None
         for metric, eps, min_delta, p99_m, warn_m, crit_m, warn_key, crit_key, label in (
             (
@@ -129,8 +130,8 @@ class StatisticalDetector:
             if val - bs.median >= min_delta and val >= info_gate and z >= 4.0:
                 warn_gate = p99_gate + max(warn_m, 0.30 * p99_gate)
                 crit_gate = p99_gate + max(crit_m, 0.50 * p99_gate)
-                warn_floor = float(thresholds.get(warn_key, 0.0))
-                crit_floor = float(thresholds.get(crit_key, 0.0))
+                warn_floor = float(rules_thresholds.get(warn_key, 0.0))
+                crit_floor = float(rules_thresholds.get(crit_key, 0.0))
                 if val >= crit_gate and z >= 8.0 and val >= crit_floor:
                     sev = "CRITICAL"
                 elif val >= warn_gate and z >= 5.5 and val >= warn_floor:
@@ -150,45 +151,52 @@ class StatisticalDetector:
                     {"load_unnormalized": load_unnormalized},
                 )
 
-        # ---- 2. Kênh Controller: Thời gian chuyến kéo dài (có bù độ bất định iot_core) ----
+        duration_cfg = ctx.metric_thresholds("duration_s")
+        duration_eps = float(duration_cfg.get("eps", 1.5))
+        duration_delta = float(duration_cfg.get("min_delta", 4.5))
+        duration_warn_z = float(duration_cfg.get("warn_z", 4.0))
+        duration_critical_z = float(duration_cfg.get("critical_z", 6.5))
+        duration_start_unc_max = float(duration_cfg.get("start_uncertainty_max_s", 10.0))
+        duration_p99_gate = bool(duration_cfg.get("p99_gate", True))
         dur = trip.get("duration_s")
         start_unc = float(trip.get("start_uncertainty_s") or 0.0)
         stop_unc = float(trip.get("stop_uncertainty_s") or 0.0)
-        if dur is not None and start_unc <= 10.0:
+        if dur is not None and start_unc <= duration_start_unc_max:
             dur_val = float(dur)
             bs = ctx.lookup_controller_baseline(
                 car, direction, floor_from, floor_to, floors_traveled, "duration_s"
             )
             if bs is not None:
-                # Trừ phần stop_uncertainty để không báo giả do nhịp gửi gói dừng bị trễ
                 effective_dur = dur_val - stop_unc
-                z = modified_z_score(effective_dur, bs.median, bs.mad, eps=1.5)
+                z = modified_z_score(effective_dur, bs.median, bs.mad, eps=duration_eps)
                 p99_gate = bs.p99 if bs.p99 is not None else bs.median
-                if effective_dur - bs.median >= 4.5 and dur_val > p99_gate and z >= 4.0:
-                    sev = "CRITICAL" if z >= 6.5 else "WARNING"
+                above_p99 = not duration_p99_gate or effective_dur > p99_gate
+                if effective_dur - bs.median >= duration_delta and above_p99 and z >= duration_warn_z:
+                    sev = "CRITICAL" if z >= duration_critical_z else "WARNING"
                     emit(
-                        "controller",
-                        sev,
-                        z,
-                        "duration_s",
-                        dur_val,
-                        bs,
-                        f"Car {car} thời gian chuyến kéo dài ({dur_val:.1f}s vs nền {bs.median:.1f}s, "
-                        f"stop_unc={stop_unc:.1f}s, z={z:.2f}) ở {bs.regime_key}.",
-                        {"stop_uncertainty_s": stop_unc, "start_uncertainty_s": start_unc},
+                        "controller", sev, z, "duration_s", effective_dur, bs,
+                        f"Car {car} thời lượng hiệu dụng kéo dài ({effective_dur:.1f}s, raw={dur_val:.1f}s, "
+                        f"nền hiệu dụng {bs.median:.1f}s, stop_unc={stop_unc:.1f}s, z={z:.2f}) ở {bs.regime_key}.",
+                        {"duration_raw_s": dur_val, "stop_uncertainty_s": stop_unc, "start_uncertainty_s": start_unc},
                     )
 
         # ---- 3. Kênh Controller: Tốc độ đỉnh tụt bất thường (chuyến >= 2 tầng) ----
+        speed_cfg = ctx.metric_thresholds("speed_max")
+        speed_eps = float(speed_cfg.get("eps", 60.0))
+        speed_delta = float(speed_cfg.get("min_delta", 250.0))
+        speed_warn_z = float(speed_cfg.get("warn_z", 4.5))
+        speed_critical_z = float(speed_cfg.get("critical_z", 7.0))
+        speed_min_floors = int(speed_cfg.get("min_floors", 2))
         spd = trip.get("speed_max")
-        if spd is not None and floors_traveled is not None and int(floors_traveled) >= 2:
+        if spd is not None and floors_traveled is not None and int(floors_traveled) >= speed_min_floors:
             spd_val = float(spd)
             bs = ctx.lookup_controller_baseline(
                 car, direction, floor_from, floor_to, floors_traveled, "speed_max"
             )
             if bs is not None:
-                z = modified_z_score(spd_val, bs.median, bs.mad, eps=60.0)
-                if bs.median - spd_val >= 250.0 and z <= -4.5:
-                    sev = "CRITICAL" if z <= -7.0 else "WARNING"
+                z = modified_z_score(spd_val, bs.median, bs.mad, eps=speed_eps)
+                if bs.median - spd_val >= speed_delta and z <= -speed_warn_z:
+                    sev = "CRITICAL" if z <= -speed_critical_z else "WARNING"
                     emit(
                         "controller",
                         sev,
@@ -233,7 +241,9 @@ class StatisticalDetector:
                     if raw_v is None:
                         continue
                     v_val = float(raw_v)
-                    bs = ctx.get_baseline("vibration", car, ep_regime, metric, str(epoch_id))
+                    bs = ctx.lookup_vibration_baseline(
+                        car, str(epoch_id), direction, floor_from, floor_to, floors_traveled, metric
+                    )
                     if bs is None:
                         continue
                     z = modified_z_score(v_val, bs.median, bs.mad, eps=eps)
