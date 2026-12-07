@@ -218,7 +218,11 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         )
 
         baselines = fit_baselines(trips, min_route_samples=20, min_sensor_samples=10)
-        ctx = EvaluationContext(baselines=baselines, min_route_samples=20)
+        ctx = EvaluationContext(
+            baselines=baselines,
+            min_route_samples=20,
+            config={"thresholds": {"statistical": {"duration_s": {"start_uncertainty_max_s": 86400.0}}}},
+        )
         det = StatisticalDetector()
 
         # 1. Chuyến bình thường ở cả epoch v1 và epoch v2 không bị báo giả
@@ -235,10 +239,15 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         evs_d = det.evaluate_trip(slow, ctx)
         self.assertTrue(any(e.metric_name == "duration_s" for e in evs_d))
 
-        # Nhưng nếu start_uncertainty_s quá lớn (30s do đứng yên lâu) -> không báo giả duration_s
+        # start_uncertainty lớn không tắt detector; duration hiệu dụng vẫn phải bị chấm.
         uncertain = _make_feature(302, duration_s=31.0, start_uncertainty_s=30.0).to_dict()
         evs_u = det.evaluate_trip(uncertain, ctx)
-        self.assertFalse(any(e.metric_name == "duration_s" for e in evs_u))
+        self.assertTrue(any(e.metric_name == "duration_s" for e in evs_u))
+
+        # Chuyến sạch với start_uncertainty lớn không phát duration false positive.
+        uncertain_clean = _make_feature(3021, duration_s=18.0, start_uncertainty_s=30.0).to_dict()
+        evs_clean = det.evaluate_trip(uncertain_clean, ctx)
+        self.assertFalse(any(e.metric_name == "duration_s" for e in evs_clean))
 
         # 4. Tiêm lỗi tụt tốc độ đỉnh (900 vs 1500 mm/s) -> bắt được speed_max
         slow_spd = _make_feature(303, speed_max=900.0).to_dict()

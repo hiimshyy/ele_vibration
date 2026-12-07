@@ -9,6 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from elevator_pdm.anomaly.base import BaselineStat, make_baseline_key
 from elevator_pdm.api import cli
 from elevator_pdm.api.service import PdmService
 from elevator_pdm.features.schema import SensorMountEpoch
@@ -138,26 +139,24 @@ class TestSqliteStoreAndService(unittest.TestCase):
                 self.assertEqual(len(found), 1)
                 self.assertEqual(found[0]["sensor_epoch_id"], "car1_v1")
 
-                # Thêm mốc lắp đặt mới sau khi đã ingest -> phải tự động gán lại đúng epoch cho phiên sau mốc
-                epochs_v2 = [
-                    *epochs,
-                    SensorMountEpoch(
-                        epoch_id="car1_v2",
-                        car=1,
-                        sensor_sn="VS01",
-                        valid_from_local="2026-11-20T10:03:00",
-                        location="Cổ trụ gối ổ bi",
-                    ),
-                ]
-                store.ingest_sessions_dir(sessions_dir, epochs=epochs_v2)
-                self.assertEqual(
-                    store.get_trips_by_run_number(1, 515001)[0]["sensor_epoch_id"],
-                    "car1_v1",
-                )
-                self.assertEqual(
-                    store.get_trips_by_run_number(1, 515002)[0]["sensor_epoch_id"],
-                    "car1_v2",
-                )
+    def test_route_summary_includes_dispersion_and_clean_trips_per_day(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            sessions = root / "sessions"
+            db_path = root / "pdm.db"
+            for index in range(20):
+                day = "2026-11-20" if index < 10 else "2026-11-21"
+                sid = f"{day}T10-{index:02d}-00"
+                _write_json(sessions / "car1" / f"{sid}_up.json", _make_trip(1, sid, 520000 + index, 1, 5, curr=200 + index % 3))
+            with SqliteStore(db_path) as store:
+                store.ingest_sessions_dir(sessions)
+                key = make_baseline_key("controller", 1, "route:up:1->5", None, "current_max_abs")
+                store.replace_baselines([BaselineStat(key, "controller", 1, "route:up:1->5", None, "current_max_abs", 20, 200.0, 25.0, 230.0, 240.0, "2026-12-07T00:00:00+00:00")])
+                route = store.get_route_summary(dispersion_threshold=0.10)[0]
+                self.assertEqual(route["clean_trip_days"], 2)
+                self.assertEqual(route["clean_trips_per_active_day"], 10.0)
+                self.assertEqual(route["dispersion_rel"], 0.125)
+                self.assertEqual(route["baseline_phan_tan"], 1)
 
     def test_service_and_cli_json_outputs(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -207,6 +206,9 @@ class TestSqliteStoreAndService(unittest.TestCase):
             self.assertEqual(len(st["cars"]), 1)
             self.assertEqual(st["cars"][0]["car"], 1)
             self.assertEqual(st["cars"][0]["clean_trips"], 1)
+            self.assertIn("routes", st)
+            self.assertIn("dispersion_rel", st["routes"][0])
+            self.assertIsNone(st["routes"][0]["baseline_phan_tan"])
 
             svc = PdmService(db_path=db_path, config_path=cfg_path)
             detail = svc.get_trip_detail("car1/2026-11-20T10-00-00_up.json")

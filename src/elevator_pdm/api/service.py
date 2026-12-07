@@ -130,6 +130,10 @@ class PdmService:
                     delete_originals=delete_originals,
                 )
 
+    def _current_dispersion_threshold(self) -> float:
+        raw_cfg, _epochs = load_sensor_config(self.config_path)
+        return float((raw_cfg.get("baseline") or {}).get("current_max_abs_dispersion_rel_threshold", 0.10))
+
     def get_system_status(self) -> dict[str, Any]:
         with SqliteStore(self.db_path) as store:
             cars = store.get_car_overview()
@@ -153,6 +157,10 @@ class PdmService:
                 "feedback_counts": store.get_feedback_summary(),
                 "sensor_mount_epochs": store.list_mount_epochs(),
                 "cars": cars,
+                "routes": store.get_route_summary(
+                    limit=10,
+                    dispersion_threshold=self._current_dispersion_threshold(),
+                ),
             }
 
     def get_route_summary(
@@ -160,8 +168,11 @@ class PdmService:
         car: Optional[int] = None,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
+        threshold = self._current_dispersion_threshold()
         with SqliteStore(self.db_path) as store:
-            return store.get_route_summary(car=car, limit=limit)
+            return store.get_route_summary(
+                car=car, limit=limit, dispersion_threshold=threshold
+            )
 
     def get_trip_detail(self, session_key: str) -> Optional[dict[str, Any]]:
         with SqliteStore(self.db_path) as store:
