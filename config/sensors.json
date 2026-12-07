@@ -18,6 +18,7 @@
     "min_vibration_route_samples": 20,
     "min_vibration_span_samples": 20,
     "min_ctrl_run_samples": 2,
+    "allow_span_statistical_alerts": false,
     "frozen_after_fit": true,
     "freeze_min_controller_groups": 5,
     "bootstrap_exclusion_z": 3.5

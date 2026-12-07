@@ -120,7 +120,8 @@ class EvaluationContext:
         if floors_traveled is not None and floors_traveled >= 1:
             span_key = f"span:{direction}:{floors_traveled}"
             span = self.get_baseline("controller", car, span_key, metric_name, None)
-            if span is not None and span.sample_count >= self.min_span_samples:
+            allow_span = bool((self.config.get("baseline") or {}).get("allow_span_statistical_alerts", False))
+            if allow_span and span is not None and span.sample_count >= self.min_span_samples:
                 return span
         return None
 
