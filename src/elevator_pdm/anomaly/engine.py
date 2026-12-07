@@ -86,7 +86,10 @@ class AnomalyEngine:
 
     @staticmethod
     def _fit_frozen_baseline(
-        store: SqliteStore, trips: list[dict[str, Any]], config: dict[str, Any]
+        store: SqliteStore,
+        trips: list[dict[str, Any]],
+        config: dict[str, Any],
+        extra_exclusions: set[str] | None = None,
     ) -> dict[str, Any]:
         """Fit hai lượt để outlier đã thấy không làm nhiễm baseline demo."""
         base = config.get("baseline") or {}
@@ -97,7 +100,11 @@ class AnomalyEngine:
             "min_vibration_route_samples": int(base.get("min_vibration_route_samples", base.get("min_sensor_samples", 10))),
             "min_vibration_span_samples": int(base.get("min_vibration_span_samples", base.get("min_sensor_samples", 10))),
         }
-        known_exclusions = store.list_anomaly_session_keys()
+        known_exclusions = (
+            store.list_anomaly_session_keys()
+            | store.list_candidate_session_keys()
+            | set(extra_exclusions or ())
+        )
         provisional = fit_baselines(trips, excluded_session_keys=known_exclusions, **kwargs)
         provisional_ctx = AnomalyEngine._make_context(provisional, config)
         statistical = StatisticalDetector()
@@ -110,8 +117,21 @@ class AnomalyEngine:
         robust_outliers = AnomalyEngine._bootstrap_outlier_keys(trips, provisional_ctx, config)
         excluded = known_exclusions | detected | robust_outliers
         final = fit_baselines(trips, excluded_session_keys=excluded, **kwargs)
-        store.replace_baselines(list(final.values()))
         return final
+
+    @staticmethod
+    def _baseline_group(stat: Any) -> tuple[str, int, str, str | None]:
+        return (stat.channel, int(stat.car), stat.regime_key, stat.sensor_epoch_id)
+
+    @classmethod
+    def _merge_frozen_groups(cls, existing: dict[str, Any], learned: dict[str, Any]) -> dict[str, Any]:
+        """Giữ nguyên group đã đủ mẫu; bổ sung group mới đủ mẫu ở lượt hiện tại."""
+        frozen_groups = {cls._baseline_group(stat) for stat in existing.values()}
+        merged = dict(existing)
+        for key, stat in learned.items():
+            if cls._baseline_group(stat) not in frozen_groups:
+                merged[key] = stat
+        return merged
 
     @staticmethod
     def _needs_confirmation(event: AnomalyEvent, config: dict[str, Any]) -> bool:
@@ -159,24 +179,34 @@ class AnomalyEngine:
         meta = store.get_meta()
         last_analyze = meta.get("last_analyze_utc")
         full_rebuild = rebuild or not last_analyze
-
-        base_cfg = cfg.get("baseline") or {}
-        freeze_enabled = bool(base_cfg.get("frozen_after_fit", False))
-        freeze_min_groups = max(1, int(base_cfg.get("freeze_min_controller_groups", 5)))
-        frozen = meta.get("baseline_frozen_at", "") not in ("", "0", "false", "False")
-        # Khi đã frozen, cả `--rebuild` chỉ rescore cùng baseline để tái lập.
-        # Trước đó baseline được học lại mỗi lượt cho đến khi đủ controller group.
-        needs_fit = (not freeze_enabled) or (not frozen) or store.count_baselines() == 0
-        if needs_fit:
-            baselines = self._fit_frozen_baseline(store, trips, cfg)
-            controller_groups = store.count_controller_groups()
-            if freeze_enabled and controller_groups >= freeze_min_groups:
-                store.set_meta("baseline_frozen_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
-                store.set_meta("baseline_excluded_sessions", str(len(store.list_anomaly_session_keys())))
-            else:
-                store.set_meta("baseline_frozen_at", "0")
+        if full_rebuild:
+            targets = trips
+            mode = "rebuild"
         else:
-            baselines = store.load_baselines()
+            targets = [trip for trip in trips if str(trip.get("ingested_at") or "") > str(last_analyze)]
+            mode = "incremental"
+
+        # Candidate của chuyến mới được chấm trên baseline group đã frozen trước khi
+        # fit group mới, nên candidate chưa xác nhận không bị baseline hấp thụ.
+        existing = store.load_baselines()
+        preflight_ctx = self._make_context(existing, cfg)
+        preflight_events = [
+            event
+            for trip in targets
+            for event in StatisticalDetector().evaluate_trip(trip, preflight_ctx)
+        ]
+        preflight_exclusions = {
+            str(event.session_key) for event in preflight_events if event.session_key
+        }
+        # Baseline được đóng băng theo từng group khi group đó đủ mẫu; các group
+        # chưa đủ tiếp tục học và được bổ sung ở lượt sau, kể cả `--rebuild`.
+        learned = self._fit_frozen_baseline(store, trips, cfg, preflight_exclusions)
+        baselines = self._merge_frozen_groups(existing, learned)
+        if {key: value.to_dict() for key, value in baselines.items()} != {
+            key: value.to_dict() for key, value in existing.items()
+        }:
+            store.replace_baselines(list(baselines.values()))
+        store.set_meta("baseline_frozen_at", "per_group")
         ctx = self._make_context(baselines, cfg)
 
         for detector in self.detectors:
@@ -185,13 +215,8 @@ class AnomalyEngine:
                 fit(trips, ctx)
 
         if full_rebuild:
-            targets = trips
-            mode = "rebuild"
             store.clear_anomalies(only_daily=False)
             store.clear_candidates()
-        else:
-            targets = [trip for trip in trips if str(trip.get("ingested_at") or "") > str(last_analyze)]
-            mode = "incremental"
 
         raw_events: list[AnomalyEvent] = []
         for detector in self.detectors:

@@ -87,7 +87,7 @@ class TestW6Baseline(unittest.TestCase):
                 engine = AnomalyEngine()
                 store.insert_trip_features([make_trip(i, current=195.0 + (i % 3) * 3.0) for i in range(6)])
                 engine.run(store, config=CONFIG)
-                self.assertEqual(store.get_meta()["baseline_frozen_at"], "0")
+                self.assertEqual(store.get_meta()["baseline_frozen_at"], "per_group")
                 self.assertEqual(store.count_controller_groups(), 0)
                 batch = []
                 for route_index in range(5):
@@ -97,7 +97,13 @@ class TestW6Baseline(unittest.TestCase):
                 store.insert_trip_features(batch)
                 engine.run(store, config=CONFIG)
                 self.assertGreaterEqual(store.count_controller_groups(), 5)
-                self.assertNotEqual(store.get_meta()["baseline_frozen_at"], "0")
+                self.assertEqual(store.get_meta()["baseline_frozen_at"], "per_group")
+                store.insert_trip_features([
+                    make_trip(300 + sample_index, floor_from=7, floor_to=9)
+                    for sample_index in range(20)
+                ])
+                engine.run(store, config=CONFIG, rebuild=True)
+                self.assertGreaterEqual(store.count_controller_groups(), 6)
 
     def test_h2_candidate_window_and_second_episode(self):
         with tempfile.TemporaryDirectory() as tmp:
