@@ -88,10 +88,15 @@ class TestW6Baseline(unittest.TestCase):
                 store.insert_trip_features([make_trip(i, current=195.0 + (i % 3) * 3.0) for i in range(6)])
                 engine.run(store, config=CONFIG)
                 self.assertEqual(store.get_meta()["baseline_frozen_at"], "0")
-                self.assertEqual(store.count_controller_baselines(), 0)
-                store.insert_trip_features([make_trip(i, current=195.0 + (i % 3) * 3.0) for i in range(6, 20)])
+                self.assertEqual(store.count_controller_groups(), 0)
+                batch = []
+                for route_index in range(5):
+                    for sample_index in range(20):
+                        idx = 100 + route_index * 20 + sample_index
+                        batch.append(make_trip(idx, floor_from=route_index, floor_to=route_index + 2))
+                store.insert_trip_features(batch)
                 engine.run(store, config=CONFIG)
-                self.assertGreaterEqual(store.count_controller_baselines(), 5)
+                self.assertGreaterEqual(store.count_controller_groups(), 5)
                 self.assertNotEqual(store.get_meta()["baseline_frozen_at"], "0")
 
     def test_h2_candidate_window_and_second_episode(self):
@@ -128,11 +133,27 @@ class TestW6Baseline(unittest.TestCase):
                 rebuilt = [(row["session_key"], row["metric_name"], row["severity"]) for row in store.list_anomalies()]
                 self.assertEqual(incremental, rebuilt)
 
+    def test_m3_reconciles_stale_sensor_epoch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._store(Path(tmp) / "pdm.db") as store:
+                stale = make_trip(1)
+                stale.start_local = "2026-11-03T10:00:00.000"
+                store.insert_trip_features([stale])
+                changed = store.reconcile_sensor_epochs(CONFIG["sensor_mount_epochs"])
+                self.assertEqual(changed, 1)
+                self.assertIsNone(store.list_all_trips()[0]["sensor_epoch_id"])
+
     def test_m1_and_m4_production_configuration(self):
         self.assertGreaterEqual(CONFIG["baseline"]["min_span_samples"], 20)
         self.assertGreaterEqual(CONFIG["baseline"]["min_vibration_span_samples"], 20)
         epoch = CONFIG["sensor_mount_epochs"][0]
         self.assertEqual(epoch["valid_from_local"], "2026-11-17T00:00:00")
+
+    def test_r_h2_critical_span_requires_confirmation(self):
+        span_event = AnomalyEvent("x", 1, "2026-12-07T00:00:00", "statistical_mad", "controller", "CRITICAL", 8.0, "current_max_abs", 300.0, 200.0, "x", {"regime_key": "span:down:2", "baseline_n": 20})
+        route_event = AnomalyEvent("y", 1, "2026-12-07T00:00:00", "statistical_mad", "controller", "CRITICAL", 8.0, "current_max_abs", 300.0, 200.0, "x", {"regime_key": "route:down:3->1", "baseline_n": 20})
+        self.assertTrue(AnomalyEngine._needs_confirmation(span_event, CONFIG))
+        self.assertFalse(AnomalyEngine._needs_confirmation(route_event, CONFIG))
 
     def test_critical_speed_event_bypasses_candidate_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -11,7 +11,7 @@ from elevator_pdm.anomaly.base import BaseDetector, DailyStats, EvaluationContex
 from elevator_pdm.anomaly.baseline import fit_baselines
 from elevator_pdm.anomaly.drift import compute_daily_health_and_drift
 from elevator_pdm.anomaly.rules import RuleBasedDetector
-from elevator_pdm.anomaly.statistical import StatisticalDetector
+from elevator_pdm.anomaly.statistical import StatisticalDetector, modified_z_score
 from elevator_pdm.features.schema import AnomalyEvent
 from elevator_pdm.store.sqlite_store import SqliteStore
 
@@ -58,6 +58,33 @@ class AnomalyEngine:
         )
 
     @staticmethod
+    def _bootstrap_outlier_keys(
+        trips: list[dict[str, Any]], ctx: EvaluationContext, config: dict[str, Any]
+    ) -> set[str]:
+        """Loại outlier controller rõ rệt khỏi lượt fit cuối khi tuyến đã đủ mẫu."""
+        limit = float((config.get("baseline") or {}).get("bootstrap_exclusion_z", 3.5))
+        out: set[str] = set()
+        for trip in trips:
+            if not trip.get("is_baseline_eligible"):
+                continue
+            for metric, default_eps in (("current_max_abs", 8.0), ("current_mean_abs", 6.0), ("speed_max", 40.0)):
+                value = trip.get(metric)
+                if value is None:
+                    continue
+                baseline = ctx.lookup_controller_baseline(
+                    int(trip["car"]), trip.get("direction"), trip.get("floor_from"),
+                    trip.get("floor_to"), trip.get("floors_traveled"), metric,
+                )
+                if baseline is None or not baseline.regime_key.startswith("route:"):
+                    continue
+                metric_cfg = ctx.metric_thresholds(metric)
+                z = modified_z_score(float(value), baseline.median, baseline.mad, float(metric_cfg.get("eps", default_eps)))
+                if abs(z) >= limit:
+                    out.add(str(trip["session_key"]))
+                    break
+        return out
+
+    @staticmethod
     def _fit_frozen_baseline(
         store: SqliteStore, trips: list[dict[str, Any]], config: dict[str, Any]
     ) -> dict[str, Any]:
@@ -80,14 +107,22 @@ class AnomalyEngine:
             for event in statistical.evaluate_trip(trip, provisional_ctx)
             if event.session_key and event.severity in ("WARNING", "CRITICAL")
         }
-        final = fit_baselines(trips, excluded_session_keys=known_exclusions | detected, **kwargs)
+        robust_outliers = AnomalyEngine._bootstrap_outlier_keys(trips, provisional_ctx, config)
+        excluded = known_exclusions | detected | robust_outliers
+        final = fit_baselines(trips, excluded_session_keys=excluded, **kwargs)
         store.replace_baselines(list(final.values()))
         return final
 
     @staticmethod
-    def _needs_confirmation(event: AnomalyEvent) -> bool:
-        """Chỉ xác nhận lặp cho candidate không nguy cấp; CRITICAL phát ngay."""
-        if event.severity == "CRITICAL":
+    def _needs_confirmation(event: AnomalyEvent, config: dict[str, Any]) -> bool:
+        """CRITICAL chỉ phát ngay khi dựa trên baseline tuyến chính xác đủ mẫu."""
+        thresholds = config.get("thresholds") or {}
+        candidate = thresholds.get("candidate") or {}
+        minimum = int(candidate.get("critical_direct_min_samples", 20))
+        context = event.context or {}
+        regime = str(context.get("regime_key") or "")
+        exact_route = regime.startswith("route:") or regime.startswith("vib_route:")
+        if event.severity == "CRITICAL" and exact_route and int(context.get("baseline_n") or 0) >= minimum:
             return False
         return event.detector_name == "statistical_mad" or event.metric_name == "vibration_data_missing"
 
@@ -100,7 +135,7 @@ class AnomalyEngine:
         window_hours = float(candidate.get("window_hours", 24.0))
         confirmed: list[AnomalyEvent] = []
         for event in events:
-            if not self._needs_confirmation(event):
+            if not self._needs_confirmation(event, config):
                 confirmed.append(event)
                 continue
             if store.record_candidate(event, required, window_hours):
@@ -119,6 +154,7 @@ class AnomalyEngine:
         """
         started = time.monotonic()
         cfg = config or {}
+        store.reconcile_sensor_epochs(cfg.get("sensor_mount_epochs") or [])
         trips = store.list_all_trips()
         meta = store.get_meta()
         last_analyze = meta.get("last_analyze_utc")
@@ -126,15 +162,15 @@ class AnomalyEngine:
 
         base_cfg = cfg.get("baseline") or {}
         freeze_enabled = bool(base_cfg.get("frozen_after_fit", False))
-        freeze_min_controller = max(1, int(base_cfg.get("freeze_min_controller_baselines", 5)))
+        freeze_min_groups = max(1, int(base_cfg.get("freeze_min_controller_groups", 5)))
         frozen = meta.get("baseline_frozen_at", "") not in ("", "0", "false", "False")
         # Khi đã frozen, cả `--rebuild` chỉ rescore cùng baseline để tái lập.
         # Trước đó baseline được học lại mỗi lượt cho đến khi đủ controller group.
         needs_fit = (not freeze_enabled) or (not frozen) or store.count_baselines() == 0
         if needs_fit:
             baselines = self._fit_frozen_baseline(store, trips, cfg)
-            controller_count = store.count_controller_baselines()
-            if freeze_enabled and controller_count >= freeze_min_controller:
+            controller_groups = store.count_controller_groups()
+            if freeze_enabled and controller_groups >= freeze_min_groups:
                 store.set_meta("baseline_frozen_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 store.set_meta("baseline_excluded_sessions", str(len(store.list_anomaly_session_keys())))
             else:

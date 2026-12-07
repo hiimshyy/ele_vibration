@@ -294,6 +294,30 @@ class SqliteStore:
         cur = self.conn.execute("SELECT key, value FROM schema_meta")
         return {row["key"]: row["value"] for row in cur.fetchall()}
 
+    def reconcile_sensor_epochs(self, config_epochs: Sequence[dict[str, Any]]) -> int:
+        """Sửa `sensor_epoch_id` cũ theo cấu hình hiện hành khi chạy phân tích/migration."""
+        by_car: dict[int, list[dict[str, Any]]] = {}
+        for epoch in config_epochs:
+            by_car.setdefault(int(epoch["car"]), []).append(epoch)
+        for epochs in by_car.values():
+            epochs.sort(key=lambda item: str(item["valid_from_local"]))
+        changes: list[tuple[Optional[str], str]] = []
+        for row in self.conn.execute("SELECT session_key, car, start_local, sensor_epoch_id FROM trip_features"):
+            expected = None
+            for epoch in by_car.get(int(row["car"]), []):
+                if str(epoch["valid_from_local"]) <= str(row["start_local"]):
+                    expected = str(epoch["epoch_id"])
+                else:
+                    break
+            if expected != row["sensor_epoch_id"]:
+                changes.append((expected, str(row["session_key"])))
+        with self.conn:
+            if changes:
+                self.conn.executemany(
+                    "UPDATE trip_features SET sensor_epoch_id = ? WHERE session_key = ?", changes
+                )
+        return len(changes)
+
     def list_all_trips(self) -> list[dict[str, Any]]:
         cur = self.conn.execute(
             "SELECT * FROM trip_features ORDER BY start_ms ASC, session_key ASC"
@@ -333,9 +357,11 @@ class SqliteStore:
     def count_baselines(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM baselines").fetchone()[0])
 
-    def count_controller_baselines(self) -> int:
+    def count_controller_groups(self) -> int:
+        """Đếm regime controller riêng biệt, không đếm 5 metric là 5 nhóm."""
         return int(self.conn.execute(
-            "SELECT COUNT(*) FROM baselines WHERE channel = 'controller'"
+            "SELECT COUNT(DISTINCT car || '|' || regime_key) FROM baselines "
+            "WHERE channel = 'controller'"
         ).fetchone()[0])
 
     def load_baselines(self) -> dict[str, Any]:
@@ -391,11 +417,11 @@ class SqliteStore:
         window_s = max(0.0, float(window_hours)) * 3600.0
         with self.conn:
             row = self.conn.execute(
-                "SELECT last_detected_at, status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
+                "SELECT first_detected_at, last_detected_at, status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
             ).fetchone()
             reset = row is not None and str(row["status"]) == "CONFIRMED"
             if row is not None and not reset and window_s > 0.0:
-                elapsed = abs((self._candidate_detected_at(event.detected_at) - self._candidate_detected_at(row["last_detected_at"])).total_seconds())
+                elapsed = abs((self._candidate_detected_at(event.detected_at) - self._candidate_detected_at(row["first_detected_at"])).total_seconds())
                 reset = elapsed > window_s
             if row is None:
                 self.conn.execute(
