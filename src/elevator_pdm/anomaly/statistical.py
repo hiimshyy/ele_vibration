@@ -1,4 +1,4 @@
-"""Detector tầng 2: Thống kê bền vững (Modified Z-score theo chế độ chạy & mount_epoch)."""
+"""Detector robust z-score (median/MAD) cho từng chuyến."""
 
 from __future__ import annotations
 
@@ -9,7 +9,13 @@ from elevator_pdm.anomaly.base import BaselineStat, DailyStats, EvaluationContex
 from elevator_pdm.collector.session_logger import TrafficFlag
 from elevator_pdm.features.schema import AnomalyEvent
 
-SKIP_STAT_FLAGS = TrafficFlag.MAINTENANCE | TrafficFlag.FAULT | TrafficFlag.FIRE
+SKIP_STAT_FLAGS = (
+    TrafficFlag.MAINTENANCE
+    | TrafficFlag.FAULT
+    | TrafficFlag.FIRE
+    | TrafficFlag.OVERLOAD
+    | TrafficFlag.REGISTER_GAP
+)
 
 
 def modified_z_score(value: float, median: float, mad: float, eps: float) -> float:
@@ -19,23 +25,22 @@ def modified_z_score(value: float, median: float, mad: float, eps: float) -> flo
 
 
 class StatisticalDetector:
-    """Phát hiện lệch bất thường từng chuyến so với baseline tuyến tầng & mốc cảm biến."""
+    """Phát hiện ứng viên bất thường từng chuyến theo baseline tuyến tầng và mốc cảm biến."""
 
     name = "statistical_mad"
     channel = "controller"
 
-    def evaluate_trip(
-        self,
-        trip: dict[str, Any],
-        ctx: EvaluationContext,
-    ) -> list[AnomalyEvent]:
+    @staticmethod
+    def _metric_config(ctx: EvaluationContext, metric: str, defaults: dict[str, Any]) -> dict[str, Any]:
+        configured = ctx.metric_thresholds(metric)
+        return {key: configured.get(key, value) for key, value in defaults.items()}
+
+    def evaluate_trip(self, trip: dict[str, Any], ctx: EvaluationContext) -> list[AnomalyEvent]:
         flags = int(trip.get("traffic_flags") or 0)
         if trip.get("incomplete") or (flags & SKIP_STAT_FLAGS):
             return []
         direction = trip.get("direction")
-        if direction not in ("up", "down"):
-            return []
-        if int(trip.get("n_ctrl_run") or 0) < 2:
+        if direction not in ("up", "down") or int(trip.get("n_ctrl_run") or 0) < 2:
             return []
 
         events: list[AnomalyEvent] = []
@@ -47,178 +52,121 @@ class StatisticalDetector:
         floors_traveled = trip.get("floors_traveled")
 
         def emit(
-            channel: str,
-            severity: str,
-            score: float,
-            metric_name: str,
-            observed: float,
-            bs: BaselineStat,
-            message: str,
-            extra: dict[str, Any] | None = None,
+            channel: str, severity: str, score: float, metric_name: str, observed: float,
+            baseline: BaselineStat, message: str, extra: dict[str, Any] | None = None,
         ) -> None:
-            ctx_payload = {
-                "regime_key": bs.regime_key,
-                "baseline_median": bs.median,
-                "baseline_mad": bs.mad,
-                "baseline_p95": bs.p95,
-                "baseline_p99": bs.p99,
-                "baseline_n": bs.sample_count,
-                "sensor_epoch_id": bs.sensor_epoch_id,
+            context = {
+                "regime_key": baseline.regime_key,
+                "baseline_median": baseline.median,
+                "baseline_mad": baseline.mad,
+                "baseline_p95": baseline.p95,
+                "baseline_p99": baseline.p99,
+                "baseline_n": baseline.sample_count,
+                "sensor_epoch_id": baseline.sensor_epoch_id,
             }
             if extra:
-                ctx_payload.update(extra)
-            events.append(
-                AnomalyEvent(
-                    session_key=session_key,
-                    car=car,
-                    detected_at=detected_at,
-                    detector_name=self.name,
-                    channel=channel,
-                    severity=severity,
-                    score=score,
-                    metric_name=metric_name,
-                    observed_value=round(observed, 4),
-                    expected_value=bs.median,
-                    message=message,
-                    context=ctx_payload,
-                )
-            )
+                context.update(extra)
+            events.append(AnomalyEvent(
+                session_key=session_key, car=car, detected_at=detected_at,
+                detector_name=self.name, channel=channel, severity=severity, score=score,
+                metric_name=metric_name, observed_value=round(observed, 4),
+                expected_value=baseline.median, message=f"Ứng viên bất thường: {message}",
+                context=context,
+            ))
 
-        # ---- 1. Kênh Controller: Dòng điện đỉnh & trung bình (một phía dương) ----
-        for metric, eps, min_delta, label in (
-            ("current_max_abs", 15.0, 55.0, "Dòng điện đỉnh (8481 raw)"),
-            ("current_mean_abs", 12.0, 45.0, "Dòng điện trung bình (8481 raw)"),
+        for metric, label in (
+            ("current_max_abs", "Dòng điện đỉnh (8481 raw)"),
+            ("current_mean_abs", "Dòng điện trung bình (8481 raw)"),
         ):
-            raw_v = trip.get(metric)
-            if raw_v is None:
+            value = trip.get(metric)
+            if value is None:
                 continue
-            val = float(raw_v)
-            bs = ctx.lookup_controller_baseline(
-                car, direction, floor_from, floor_to, floors_traveled, metric
-            )
-            if bs is None:
+            cfg = self._metric_config(ctx, metric, {
+                "eps": 15.0 if metric == "current_max_abs" else 12.0,
+                "min_delta": 55.0 if metric == "current_max_abs" else 45.0,
+                "warn_z": 4.0, "critical_z": 6.5, "p99_gate": True,
+            })
+            val = float(value)
+            baseline = ctx.lookup_controller_baseline(car, direction, floor_from, floor_to, floors_traveled, metric)
+            if baseline is None:
                 continue
-            z = modified_z_score(val, bs.median, bs.mad, eps)
-            p99_gate = bs.p99 if bs.p99 is not None else bs.median
-            if val - bs.median >= min_delta and val > p99_gate and z >= 4.0:
-                sev = "CRITICAL" if (z >= 6.5 and val > p99_gate + min_delta * 0.6) else "WARNING"
-                emit(
-                    "controller",
-                    sev,
-                    z,
-                    metric,
-                    val,
-                    bs,
-                    f"Car {car} {label} tăng bất thường ({val:.1f} vs nền {bs.median:.1f}, "
-                    f"p99={p99_gate:.1f}, z={z:.2f}) ở {bs.regime_key}.",
-                )
+            z = modified_z_score(val, baseline.median, baseline.mad, float(cfg["eps"]))
+            p99 = baseline.p99 if baseline.p99 is not None else baseline.median
+            above_p99 = not bool(cfg["p99_gate"]) or val > p99
+            if val - baseline.median >= float(cfg["min_delta"]) and above_p99 and z >= float(cfg["warn_z"]):
+                severity = "CRITICAL" if z >= float(cfg["critical_z"]) else "WARNING"
+                emit("controller", severity, z, metric, val, baseline,
+                     f"Car {car} {label} tăng ({val:.1f} raw vs nền {baseline.median:.1f} raw, p99={p99:.1f}, z={z:.2f}) ở {baseline.regime_key}.")
 
-        # ---- 2. Kênh Controller: Thời gian chuyến kéo dài (có bù độ bất định iot_core) ----
-        dur = trip.get("duration_s")
+        duration = trip.get("duration_s")
+        cfg = self._metric_config(ctx, "duration_s", {
+            "eps": 1.5, "min_delta": 4.5, "warn_z": 4.0, "critical_z": 6.5,
+            "start_uncertainty_max_s": 10.0, "p99_gate": True,
+        })
         start_unc = float(trip.get("start_uncertainty_s") or 0.0)
         stop_unc = float(trip.get("stop_uncertainty_s") or 0.0)
-        if dur is not None and start_unc <= 10.0:
-            dur_val = float(dur)
-            bs = ctx.lookup_controller_baseline(
-                car, direction, floor_from, floor_to, floors_traveled, "duration_s"
-            )
-            if bs is not None:
-                # Trừ phần stop_uncertainty để không báo giả do nhịp gửi gói dừng bị trễ
-                effective_dur = dur_val - stop_unc
-                z = modified_z_score(effective_dur, bs.median, bs.mad, eps=1.5)
-                p99_gate = bs.p99 if bs.p99 is not None else bs.median
-                if effective_dur - bs.median >= 4.5 and dur_val > p99_gate and z >= 4.0:
-                    sev = "CRITICAL" if z >= 6.5 else "WARNING"
-                    emit(
-                        "controller",
-                        sev,
-                        z,
-                        "duration_s",
-                        dur_val,
-                        bs,
-                        f"Car {car} thời gian chuyến kéo dài ({dur_val:.1f}s vs nền {bs.median:.1f}s, "
-                        f"stop_unc={stop_unc:.1f}s, z={z:.2f}) ở {bs.regime_key}.",
-                        {"stop_uncertainty_s": stop_unc, "start_uncertainty_s": start_unc},
-                    )
+        if duration is not None and start_unc <= float(cfg["start_uncertainty_max_s"]):
+            duration_value = float(duration)
+            baseline = ctx.lookup_controller_baseline(car, direction, floor_from, floor_to, floors_traveled, "duration_s")
+            if baseline is not None:
+                effective = duration_value - stop_unc
+                z = modified_z_score(effective, baseline.median, baseline.mad, float(cfg["eps"]))
+                p99 = baseline.p99 if baseline.p99 is not None else baseline.median
+                above_p99 = not bool(cfg["p99_gate"]) or duration_value > p99
+                if effective - baseline.median >= float(cfg["min_delta"]) and above_p99 and z >= float(cfg["warn_z"]):
+                    severity = "CRITICAL" if z >= float(cfg["critical_z"]) else "WARNING"
+                    emit("controller", severity, z, "duration_s", duration_value, baseline,
+                         f"Car {car} thời gian chuyến kéo dài ({duration_value:.1f}s vs nền {baseline.median:.1f}s, stop_unc={stop_unc:.1f}s, z={z:.2f}) ở {baseline.regime_key}.",
+                         {"stop_uncertainty_s": stop_unc, "start_uncertainty_s": start_unc})
 
-        # ---- 3. Kênh Controller: Tốc độ đỉnh tụt bất thường (chuyến >= 2 tầng) ----
-        spd = trip.get("speed_max")
-        if spd is not None and floors_traveled is not None and int(floors_traveled) >= 2:
-            spd_val = float(spd)
-            bs = ctx.lookup_controller_baseline(
-                car, direction, floor_from, floor_to, floors_traveled, "speed_max"
-            )
-            if bs is not None:
-                z = modified_z_score(spd_val, bs.median, bs.mad, eps=60.0)
-                if bs.median - spd_val >= 250.0 and z <= -4.5:
-                    sev = "CRITICAL" if z <= -7.0 else "WARNING"
-                    emit(
-                        "controller",
-                        sev,
-                        abs(z),
-                        "speed_max",
-                        spd_val,
-                        bs,
-                        f"Car {car} tốc độ đỉnh thấp bất thường ({spd_val:.0f} vs nền {bs.median:.0f} mm/s, "
-                        f"z={z:.2f}) ở {bs.regime_key}.",
-                    )
+        speed = trip.get("speed_max")
+        cfg = self._metric_config(ctx, "speed_max", {
+            "eps": 60.0, "min_delta": 250.0, "warn_z": 4.5, "critical_z": 7.0, "min_floors": 2,
+        })
+        if speed is not None and floors_traveled is not None and int(floors_traveled) >= int(cfg["min_floors"]):
+            speed_value = float(speed)
+            baseline = ctx.lookup_controller_baseline(car, direction, floor_from, floor_to, floors_traveled, "speed_max")
+            if baseline is not None:
+                z = modified_z_score(speed_value, baseline.median, baseline.mad, float(cfg["eps"]))
+                if baseline.median - speed_value >= float(cfg["min_delta"]) and z <= -float(cfg["warn_z"]):
+                    severity = "CRITICAL" if z <= -float(cfg["critical_z"]) else "WARNING"
+                    emit("controller", severity, abs(z), "speed_max", speed_value, baseline,
+                         f"Car {car} tốc độ đỉnh thấp ({speed_value:.0f} vs nền {baseline.median:.0f} mm/s, z={z:.2f}) ở {baseline.regime_key}.")
 
-        # ---- 4. Kênh Nhiệt độ & Rung tổng (tách theo sensor_epoch_id) ----
         epoch_id = trip.get("sensor_epoch_id")
-        if epoch_id:
-            ep_regime = f"epoch:{epoch_id}"
+        if not epoch_id:
+            return events
+        temp_value = trip.get("temp_mean")
+        cfg = self._metric_config(ctx, "temp_mean", {"eps": 1.5, "min_delta": 5.0, "warn_z": 4.0, "critical_z": 6.5})
+        if temp_value is not None:
+            baseline = ctx.get_baseline("thermal", car, f"epoch:{epoch_id}", "temp_mean", str(epoch_id))
+            if baseline is not None:
+                value = float(temp_value)
+                z = modified_z_score(value, baseline.median, baseline.mad, float(cfg["eps"]))
+                if value - baseline.median >= float(cfg["min_delta"]) and z >= float(cfg["warn_z"]):
+                    severity = "CRITICAL" if z >= float(cfg["critical_z"]) else "WARNING"
+                    emit("thermal", severity, z, "temp_mean", value, baseline,
+                         f"Car {car} nhiệt độ trung bình tăng ({value:.1f}°C vs nền {baseline.median:.1f}°C, z={z:.2f}, epoch={epoch_id}).")
 
-            temp_mean = trip.get("temp_mean")
-            if temp_mean is not None:
-                t_val = float(temp_mean)
-                bs = ctx.get_baseline("thermal", car, ep_regime, "temp_mean", str(epoch_id))
-                if bs is not None:
-                    z = modified_z_score(t_val, bs.median, bs.mad, eps=1.5)
-                    if t_val - bs.median >= 5.0 and z >= 4.0:
-                        sev = "CRITICAL" if z >= 6.5 else "WARNING"
-                        emit(
-                            "thermal",
-                            sev,
-                            z,
-                            "temp_mean",
-                            t_val,
-                            bs,
-                            f"Car {car} nhiệt độ trung bình tăng bất thường ({t_val:.1f}°C vs nền "
-                            f"{bs.median:.1f}°C, z={z:.2f}, epoch={epoch_id}).",
-                        )
-
-            if int(trip.get("n_vib_run") or 0) >= 2:
-                for metric, eps, min_delta, unit in (
-                    ("vib_a_max", 0.3, 1.0, "m/s²"),
-                    ("vib_v_max", 0.3, 1.0, "mm/s"),
-                ):
-                    raw_v = trip.get(metric)
-                    if raw_v is None:
-                        continue
-                    v_val = float(raw_v)
-                    bs = ctx.get_baseline("vibration", car, ep_regime, metric, str(epoch_id))
-                    if bs is None:
-                        continue
-                    z = modified_z_score(v_val, bs.median, bs.mad, eps=eps)
-                    p99_gate = bs.p99 if bs.p99 is not None else bs.median
-                    if v_val - bs.median >= min_delta and v_val > p99_gate and z >= 4.0:
-                        sev = "CRITICAL" if z >= 6.5 else "WARNING"
-                        emit(
-                            "vibration",
-                            sev,
-                            z,
-                            metric,
-                            v_val,
-                            bs,
-                            f"Car {car} {metric} vượt nền bất thường ({v_val:.2f} vs nền "
-                            f"{bs.median:.2f} {unit}, z={z:.2f}, epoch={epoch_id}).",
-                        )
-
+        if int(trip.get("n_vib_run") or 0) < 2:
+            return events
+        for metric, unit in (("vib_a_max", "m/s²"), ("vib_v_max", "mm/s")):
+            value = trip.get(metric)
+            if value is None:
+                continue
+            cfg = self._metric_config(ctx, metric, {"eps": 0.3, "min_delta": 1.0, "warn_z": 4.0, "critical_z": 6.5, "p99_gate": True})
+            baseline = ctx.lookup_vibration_baseline(car, str(epoch_id), direction, floor_from, floor_to, floors_traveled, metric)
+            if baseline is None:
+                continue
+            vibration = float(value)
+            z = modified_z_score(vibration, baseline.median, baseline.mad, float(cfg["eps"]))
+            p99 = baseline.p99 if baseline.p99 is not None else baseline.median
+            above_p99 = not bool(cfg["p99_gate"]) or vibration > p99
+            if vibration - baseline.median >= float(cfg["min_delta"]) and above_p99 and z >= float(cfg["warn_z"]):
+                severity = "CRITICAL" if z >= float(cfg["critical_z"]) else "WARNING"
+                emit("vibration", severity, z, metric, vibration, baseline,
+                     f"Car {car} {metric} tăng ({vibration:.2f} vs nền {baseline.median:.2f} {unit}, z={z:.2f}, epoch={epoch_id}).")
         return events
 
-    def evaluate_daily(
-        self,
-        day_stats: DailyStats,
-        ctx: EvaluationContext,
-    ) -> list[AnomalyEvent]:
+    def evaluate_daily(self, day_stats: DailyStats, ctx: EvaluationContext) -> list[AnomalyEvent]:
         return []

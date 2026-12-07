@@ -308,6 +308,88 @@ class SqliteStore:
     def count_baselines(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM baselines").fetchone()[0])
 
+    def load_baselines(self) -> dict[str, Any]:
+        """Đọc baseline đã đóng băng từ SQLite để chấm tăng dần không học lại."""
+        from elevator_pdm.anomaly.base import BaselineStat
+
+        rows = self.conn.execute("SELECT * FROM baselines ORDER BY baseline_key").fetchall()
+        return {
+            str(row["baseline_key"]): BaselineStat(
+                baseline_key=str(row["baseline_key"]), channel=str(row["channel"]),
+                car=int(row["car"]), regime_key=str(row["regime_key"]),
+                sensor_epoch_id=row["sensor_epoch_id"], metric_name=str(row["metric_name"]),
+                sample_count=int(row["sample_count"]), median=float(row["median"]),
+                mad=float(row["mad"]), p95=row["p95"], p99=row["p99"],
+                updated_at=str(row["updated_at"]),
+            )
+            for row in rows
+        }
+
+    def list_anomaly_session_keys(self) -> set[str]:
+        """Trả về các chuyến đã có cảnh báo để loại khỏi lượt fit baseline kế tiếp."""
+        return {
+            str(row[0]) for row in self.conn.execute(
+                "SELECT DISTINCT session_key FROM anomalies WHERE session_key IS NOT NULL "
+                "AND severity IN ('WARNING', 'CRITICAL')"
+            ).fetchall()
+        }
+
+    def clear_candidates(self) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM candidate_hits")
+            self.conn.execute("DELETE FROM anomaly_candidates")
+
+    def record_candidate(self, event: AnomalyEvent, required_hits: int) -> bool:
+        """Ghi một hit ứng viên; trả về True đúng một lần khi đủ chuyến xác nhận."""
+        if not event.session_key:
+            return True
+        context = event.context or {}
+        regime = str(context.get("regime_key") or "")
+        epoch = context.get("sensor_epoch_id")
+        candidate_key = "|".join((str(event.car), event.detector_name, event.channel,
+                                  event.metric_name, regime, str(epoch or "-")))
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        required = max(1, int(required_hits))
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
+            ).fetchone()
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO anomaly_candidates (candidate_key, car, detector_name, channel, "
+                    "metric_name, regime_key, sensor_epoch_id, first_session_key, first_detected_at, "
+                    "last_session_key, last_detected_at, hit_count, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'PENDING', ?, ?)",
+                    (candidate_key, event.car, event.detector_name, event.channel, event.metric_name,
+                     regime, epoch, event.session_key, event.detected_at, event.session_key,
+                     event.detected_at, now, now),
+                )
+                status = "PENDING"
+            else:
+                status = str(row["status"])
+            before = self.conn.total_changes
+            self.conn.execute(
+                "INSERT OR IGNORE INTO candidate_hits(candidate_key, session_key, detected_at) VALUES (?, ?, ?)",
+                (candidate_key, event.session_key, event.detected_at),
+            )
+            inserted = self.conn.total_changes > before
+            if inserted:
+                self.conn.execute(
+                    "UPDATE anomaly_candidates SET hit_count = hit_count + 1, last_session_key = ?, "
+                    "last_detected_at = ?, updated_at = ? WHERE candidate_key = ?",
+                    (event.session_key, event.detected_at, now, candidate_key),
+                )
+            current = self.conn.execute(
+                "SELECT hit_count, status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
+            ).fetchone()
+            if str(current["status"]) == "PENDING" and int(current["hit_count"]) >= required:
+                self.conn.execute(
+                    "UPDATE anomaly_candidates SET status = 'CONFIRMED', confirmed_at = ?, updated_at = ? "
+                    "WHERE candidate_key = ?", (now, now, candidate_key),
+                )
+                return True
+        return False
+
     def clear_anomalies(self, only_daily: bool = False) -> None:
         with self.conn:
             if only_daily:
@@ -329,24 +411,17 @@ class SqliteStore:
             return 0
         sql = """
         INSERT INTO anomalies (
-            session_key, car, detected_at, detector_name, channel,
+            session_key, car, detected_at, created_at, detector_name, channel,
             severity, score, metric_name, observed_value, expected_value,
             message, context_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         rows = [
             (
-                e.session_key,
-                e.car,
-                e.detected_at,
-                e.detector_name,
-                e.channel,
-                e.severity,
-                e.score,
-                e.metric_name,
-                e.observed_value,
-                e.expected_value,
-                e.message,
+                e.session_key, e.car, e.detected_at, e.created_at or now,
+                e.detector_name, e.channel, e.severity, e.score, e.metric_name,
+                e.observed_value, e.expected_value, e.message,
                 json.dumps(e.context, ensure_ascii=False),
             )
             for e in events
@@ -379,6 +454,7 @@ class SqliteStore:
                     expected_value=r["expected_value"],
                     message=str(r["message"]),
                     context=ctx,
+                    created_at=str(r["created_at"]),
                 )
             )
         return out

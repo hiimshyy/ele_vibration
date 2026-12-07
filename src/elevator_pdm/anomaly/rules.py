@@ -28,7 +28,14 @@ class RuleBasedDetector:
         flags = int(trip.get("traffic_flags") or 0)
         incomplete = bool(trip.get("incomplete"))
         is_maint = bool(flags & TrafficFlag.MAINTENANCE)
-        th = ctx.thresholds
+        th = {
+            "temp_warn_c": ctx.threshold("rules", "temp_warn_c", 65.0),
+            "temp_crit_c": ctx.threshold("rules", "temp_crit_c", 75.0),
+            "vib_v_warn_mm_s": ctx.threshold("rules", "vib_v_warn_mm_s", 4.5),
+            "vib_v_crit_mm_s": ctx.threshold("rules", "vib_v_crit_mm_s", 7.1),
+            "missing_vibration_min_ctrl_samples": ctx.threshold("rules", "missing_vibration_min_ctrl_samples", 2.0),
+            "missing_vibration_min_run_samples": ctx.threshold("rules", "missing_vibration_min_run_samples", 2.0),
+        }
 
         def emit(
             channel: str,
@@ -217,6 +224,37 @@ class RuleBasedDetector:
                     f"Car {car} vận tốc rung đạt {v_val:.1f} mm/s (>= ngưỡng cảnh báo {v_warn:.1f} mm/s).",
                     {"sensor_epoch_id": trip.get("sensor_epoch_id")},
                 )
+
+        # 6. Mất dữ liệu rung: chỉ Car có epoch cảm biến và chuyến controller đủ tin cậy.
+        # Car 2 không có epoch nên không sinh báo giả theo thiết kế PoC.
+        if (
+            trip.get("sensor_epoch_id")
+            and not incomplete
+            and not is_maint
+            and not (flags & (TrafficFlag.FAULT | TrafficFlag.FIRE | TrafficFlag.OVERLOAD))
+            and int(trip.get("n_ctrl_run") or 0) >= int(th["missing_vibration_min_ctrl_samples"])
+            and int(trip.get("n_vib_run") or 0) < int(th["missing_vibration_min_run_samples"])
+        ):
+            observed = float(trip.get("n_vib_run") or 0)
+            expected = float(th["missing_vibration_min_run_samples"])
+            emit(
+                "vibration",
+                "INFO",
+                expected - observed,
+                "vibration_data_missing",
+                observed,
+                expected,
+                f"Ứng viên mất dữ liệu rung: Car {car} chỉ có {int(observed)} mẫu phase run "
+                f"(cần tối thiểu {int(expected)}) trong chuyến {trip.get('session_id')}.",
+                {
+                    "sensor_epoch_id": trip.get("sensor_epoch_id"),
+                    "n_vib_total": int(trip.get("n_vib_total") or 0),
+                    "n_vib_run": int(observed),
+                    "direction": trip.get("direction"),
+                    "floor_from": trip.get("floor_from"),
+                    "floor_to": trip.get("floor_to"),
+                },
+            )
 
         return events
 

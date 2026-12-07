@@ -85,7 +85,9 @@ def _build_feature_vector(
             if bs_t is not None:
                 temp_z = modified_z_score(float(trip["temp_mean"]), bs_t.median, bs_t.mad, 1.5)
         if trip.get("vib_a_max") is not None and int(trip.get("n_vib_run") or 0) >= 2:
-            bs_v = ctx.get_baseline("vibration", car, ep_regime, "vib_a_max", str(epoch_id))
+            bs_v = ctx.lookup_vibration_baseline(
+                car, str(epoch_id), direction, ff, ft, span, "vib_a_max"
+            )
             if bs_v is not None:
                 vib_a_z = modified_z_score(float(trip["vib_a_max"]), bs_v.median, bs_v.mad, 0.3)
 
