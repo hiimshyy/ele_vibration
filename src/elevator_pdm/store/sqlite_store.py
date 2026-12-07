@@ -333,6 +333,11 @@ class SqliteStore:
     def count_baselines(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM baselines").fetchone()[0])
 
+    def count_controller_baselines(self) -> int:
+        return int(self.conn.execute(
+            "SELECT COUNT(*) FROM baselines WHERE channel = 'controller'"
+        ).fetchone()[0])
+
     def load_baselines(self) -> dict[str, Any]:
         """Đọc baseline đã đóng băng từ SQLite để chấm tăng dần không học lại."""
         from elevator_pdm.anomaly.base import BaselineStat
@@ -364,8 +369,16 @@ class SqliteStore:
             self.conn.execute("DELETE FROM candidate_hits")
             self.conn.execute("DELETE FROM anomaly_candidates")
 
-    def record_candidate(self, event: AnomalyEvent, required_hits: int) -> bool:
-        """Ghi một hit ứng viên; trả về True đúng một lần khi đủ chuyến xác nhận."""
+    @staticmethod
+    def _candidate_detected_at(value: str) -> datetime:
+        text = str(value).replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    def record_candidate(self, event: AnomalyEvent, required_hits: int, window_hours: float) -> bool:
+        """Ghi hit ứng viên trong cửa sổ thời gian; sau confirm mở được episode mới."""
         if not event.session_key:
             return True
         context = event.context or {}
@@ -375,10 +388,15 @@ class SqliteStore:
                                   event.metric_name, regime, str(epoch or "-")))
         now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         required = max(1, int(required_hits))
+        window_s = max(0.0, float(window_hours)) * 3600.0
         with self.conn:
             row = self.conn.execute(
-                "SELECT status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
+                "SELECT last_detected_at, status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
             ).fetchone()
+            reset = row is not None and str(row["status"]) == "CONFIRMED"
+            if row is not None and not reset and window_s > 0.0:
+                elapsed = abs((self._candidate_detected_at(event.detected_at) - self._candidate_detected_at(row["last_detected_at"])).total_seconds())
+                reset = elapsed > window_s
             if row is None:
                 self.conn.execute(
                     "INSERT INTO anomaly_candidates (candidate_key, car, detector_name, channel, "
@@ -389,16 +407,20 @@ class SqliteStore:
                      regime, epoch, event.session_key, event.detected_at, event.session_key,
                      event.detected_at, now, now),
                 )
-                status = "PENDING"
-            else:
-                status = str(row["status"])
+            elif reset:
+                self.conn.execute("DELETE FROM candidate_hits WHERE candidate_key = ?", (candidate_key,))
+                self.conn.execute(
+                    "UPDATE anomaly_candidates SET first_session_key = ?, first_detected_at = ?, "
+                    "last_session_key = ?, last_detected_at = ?, hit_count = 0, status = 'PENDING', "
+                    "confirmed_at = NULL, updated_at = ? WHERE candidate_key = ?",
+                    (event.session_key, event.detected_at, event.session_key, event.detected_at, now, candidate_key),
+                )
             before = self.conn.total_changes
             self.conn.execute(
                 "INSERT OR IGNORE INTO candidate_hits(candidate_key, session_key, detected_at) VALUES (?, ?, ?)",
                 (candidate_key, event.session_key, event.detected_at),
             )
-            inserted = self.conn.total_changes > before
-            if inserted:
+            if self.conn.total_changes > before:
                 self.conn.execute(
                     "UPDATE anomaly_candidates SET hit_count = hit_count + 1, last_session_key = ?, "
                     "last_detected_at = ?, updated_at = ? WHERE candidate_key = ?",

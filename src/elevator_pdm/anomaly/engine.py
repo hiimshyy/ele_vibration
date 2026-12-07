@@ -82,12 +82,13 @@ class AnomalyEngine:
         }
         final = fit_baselines(trips, excluded_session_keys=known_exclusions | detected, **kwargs)
         store.replace_baselines(list(final.values()))
-        store.set_meta("baseline_frozen_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
-        store.set_meta("baseline_excluded_sessions", str(len(known_exclusions | detected)))
         return final
 
     @staticmethod
     def _needs_confirmation(event: AnomalyEvent) -> bool:
+        """Chỉ xác nhận lặp cho candidate không nguy cấp; CRITICAL phát ngay."""
+        if event.severity == "CRITICAL":
+            return False
         return event.detector_name == "statistical_mad" or event.metric_name == "vibration_data_missing"
 
     def _confirm_candidates(
@@ -96,12 +97,13 @@ class AnomalyEngine:
         thresholds = config.get("thresholds") or {}
         candidate = thresholds.get("candidate") or {}
         required = max(1, int(candidate.get("confirm_distinct_trips", 3)))
+        window_hours = float(candidate.get("window_hours", 24.0))
         confirmed: list[AnomalyEvent] = []
         for event in events:
             if not self._needs_confirmation(event):
                 confirmed.append(event)
                 continue
-            if store.record_candidate(event, required):
+            if store.record_candidate(event, required, window_hours):
                 event.context = dict(event.context)
                 event.context["confirmation_required"] = required
                 event.context["confirmation_status"] = "CONFIRMED"
@@ -122,8 +124,21 @@ class AnomalyEngine:
         last_analyze = meta.get("last_analyze_utc")
         full_rebuild = rebuild or not last_analyze
 
-        if full_rebuild or store.count_baselines() == 0:
+        base_cfg = cfg.get("baseline") or {}
+        freeze_enabled = bool(base_cfg.get("frozen_after_fit", False))
+        freeze_min_controller = max(1, int(base_cfg.get("freeze_min_controller_baselines", 5)))
+        frozen = meta.get("baseline_frozen_at", "") not in ("", "0", "false", "False")
+        # Khi đã frozen, cả `--rebuild` chỉ rescore cùng baseline để tái lập.
+        # Trước đó baseline được học lại mỗi lượt cho đến khi đủ controller group.
+        needs_fit = (not freeze_enabled) or (not frozen) or store.count_baselines() == 0
+        if needs_fit:
             baselines = self._fit_frozen_baseline(store, trips, cfg)
+            controller_count = store.count_controller_baselines()
+            if freeze_enabled and controller_count >= freeze_min_controller:
+                store.set_meta("baseline_frozen_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                store.set_meta("baseline_excluded_sessions", str(len(store.list_anomaly_session_keys())))
+            else:
+                store.set_meta("baseline_frozen_at", "0")
         else:
             baselines = store.load_baselines()
         ctx = self._make_context(baselines, cfg)
