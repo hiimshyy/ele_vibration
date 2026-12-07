@@ -390,6 +390,14 @@ class SqliteStore:
             ).fetchall()
         }
 
+    def list_candidate_session_keys(self) -> set[str]:
+        """Mọi candidate hit là dữ liệu nghi ngờ, không được đưa vào fit đang học."""
+        return {
+            str(row[0]) for row in self.conn.execute(
+                "SELECT DISTINCT session_key FROM candidate_hits"
+            ).fetchall()
+        }
+
     def clear_candidates(self) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM candidate_hits")
