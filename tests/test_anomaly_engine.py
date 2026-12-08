@@ -265,6 +265,33 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         self.assertTrue(any(e.metric_name == "vib_a_max" for e in evs_v))
         self.assertTrue(any(e.metric_name == "vib_v_max" for e in evs_v))
 
+    def test_vibration_thresholds_skip_flags_and_candidate_label(self):
+        """Cấu hình thật phải điều khiển ngưỡng rung, trừ cờ board khỏi statistical."""
+        trips = [
+            _make_feature(
+                i,
+                vib_v_max=0.2 + (i % 3) * 0.05,
+                vib_a_max=0.3 + (i % 3) * 0.05,
+            ).to_dict()
+            for i in range(25)
+        ]
+        baselines = fit_baselines(trips, min_route_samples=20, min_sensor_samples=10)
+        config = json.loads((Path(__file__).parents[1] / "config" / "sensors.json").read_text(encoding="utf-8"))
+        ctx = EvaluationContext(baselines=baselines, config=config, min_route_samples=20)
+        detector = StatisticalDetector()
+
+        # Theo config thật, rung 1.0 mm/s so với nền ~0.25 mm/s phải vượt `vib_v_max`.
+        abnormal = _make_feature(500, vib_v_max=1.0, vib_a_max=0.4).to_dict()
+        events = detector.evaluate_trip(abnormal, ctx)
+        vibration = [event for event in events if event.metric_name == "vib_v_max"]
+        self.assertEqual(len(vibration), 1)
+        self.assertTrue(vibration[0].message.startswith("Ứng viên bất thường:"))
+
+        for flag in (TrafficFlag.OVERLOAD, TrafficFlag.REGISTER_GAP):
+            flagged = dict(abnormal)
+            flagged["traffic_flags"] = flag
+            self.assertEqual(detector.evaluate_trip(flagged, ctx), [])
+
     def test_heavy_load_current_gating_avoids_rush_hour_false_warnings(self):
         """Dòng giờ cao điểm sát p99 hoặc dưới sàn định mức không gây WARNING/CRITICAL giả."""
         trips = []

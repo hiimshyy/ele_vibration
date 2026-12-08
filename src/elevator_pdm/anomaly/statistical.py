@@ -9,7 +9,13 @@ from elevator_pdm.anomaly.base import BaselineStat, DailyStats, EvaluationContex
 from elevator_pdm.collector.session_logger import TrafficFlag
 from elevator_pdm.features.schema import AnomalyEvent
 
-SKIP_STAT_FLAGS = TrafficFlag.MAINTENANCE | TrafficFlag.FAULT | TrafficFlag.FIRE
+SKIP_STAT_FLAGS = (
+    TrafficFlag.MAINTENANCE
+    | TrafficFlag.FAULT
+    | TrafficFlag.FIRE
+    | TrafficFlag.OVERLOAD
+    | TrafficFlag.REGISTER_GAP
+)
 
 
 def modified_z_score(value: float, median: float, mad: float, eps: float) -> float:
@@ -23,6 +29,14 @@ class StatisticalDetector:
 
     name = "statistical_mad"
     channel = "controller"
+
+    @staticmethod
+    def _metric_config(
+        ctx: EvaluationContext, metric: str, defaults: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Đọc ngưỡng statistical theo metric, với mặc định tương thích cấu hình cũ."""
+        configured = ctx.metric_thresholds(metric)
+        return {key: configured.get(key, value) for key, value in defaults.items()}
 
     def evaluate_trip(
         self,
@@ -79,7 +93,7 @@ class StatisticalDetector:
                     metric_name=metric_name,
                     observed_value=round(observed, 4),
                     expected_value=bs.median,
-                    message=message,
+                    message=f"Ứng viên bất thường: {message}",
                     context=ctx_payload,
                 )
             )
@@ -214,13 +228,21 @@ class StatisticalDetector:
             ep_regime = f"epoch:{epoch_id}"
 
             temp_mean = trip.get("temp_mean")
+            temp_cfg = self._metric_config(
+                ctx,
+                "temp_mean",
+                {"eps": 1.5, "min_delta": 5.0, "warn_z": 4.0, "critical_z": 6.5},
+            )
             if temp_mean is not None:
                 t_val = float(temp_mean)
                 bs = ctx.get_baseline("thermal", car, ep_regime, "temp_mean", str(epoch_id))
                 if bs is not None:
-                    z = modified_z_score(t_val, bs.median, bs.mad, eps=1.5)
-                    if t_val - bs.median >= 5.0 and z >= 4.0:
-                        sev = "CRITICAL" if z >= 6.5 else "WARNING"
+                    z = modified_z_score(t_val, bs.median, bs.mad, eps=float(temp_cfg["eps"]))
+                    if (
+                        t_val - bs.median >= float(temp_cfg["min_delta"])
+                        and z >= float(temp_cfg["warn_z"])
+                    ):
+                        sev = "CRITICAL" if z >= float(temp_cfg["critical_z"]) else "WARNING"
                         emit(
                             "thermal",
                             sev,
@@ -233,23 +255,39 @@ class StatisticalDetector:
                         )
 
             if int(trip.get("n_vib_run") or 0) >= 2:
-                for metric, eps, min_delta, unit in (
-                    ("vib_a_max", 0.3, 1.0, "m/s²"),
-                    ("vib_v_max", 0.3, 1.0, "mm/s"),
+                for metric, unit in (
+                    ("vib_a_max", "m/s²"),
+                    ("vib_v_max", "mm/s"),
                 ):
                     raw_v = trip.get(metric)
                     if raw_v is None:
                         continue
+                    vib_cfg = self._metric_config(
+                        ctx,
+                        metric,
+                        {
+                            "eps": 0.3,
+                            "min_delta": 1.0,
+                            "warn_z": 4.0,
+                            "critical_z": 6.5,
+                            "p99_gate": True,
+                        },
+                    )
                     v_val = float(raw_v)
                     bs = ctx.lookup_vibration_baseline(
                         car, str(epoch_id), direction, floor_from, floor_to, floors_traveled, metric
                     )
                     if bs is None:
                         continue
-                    z = modified_z_score(v_val, bs.median, bs.mad, eps=eps)
+                    z = modified_z_score(v_val, bs.median, bs.mad, eps=float(vib_cfg["eps"]))
                     p99_gate = bs.p99 if bs.p99 is not None else bs.median
-                    if v_val - bs.median >= min_delta and v_val > p99_gate and z >= 4.0:
-                        sev = "CRITICAL" if z >= 6.5 else "WARNING"
+                    above_p99 = not bool(vib_cfg["p99_gate"]) or v_val > p99_gate
+                    if (
+                        v_val - bs.median >= float(vib_cfg["min_delta"])
+                        and above_p99
+                        and z >= float(vib_cfg["warn_z"])
+                    ):
+                        sev = "CRITICAL" if z >= float(vib_cfg["critical_z"]) else "WARNING"
                         emit(
                             "vibration",
                             sev,

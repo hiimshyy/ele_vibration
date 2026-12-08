@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -200,7 +200,18 @@ class SqliteStore:
         """Ghi theo lô các `TripFeature` (bỏ qua nếu trùng `session_key`)."""
         if not features:
             return 0
-        now_utc = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        now = datetime.now(timezone.utc)
+        last_ingested = self.conn.execute("SELECT MAX(ingested_at) FROM trip_features").fetchone()[0]
+        last_analyzed = self.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'last_analyze_utc'"
+        ).fetchone()
+        latest_watermark = max(
+            str(last_ingested or ""),
+            str(last_analyzed[0] if last_analyzed else ""),
+        )
+        if latest_watermark and now.isoformat(timespec="microseconds") <= latest_watermark:
+            now = datetime.fromisoformat(latest_watermark) + timedelta(microseconds=1)
+        now_utc = now.isoformat(timespec="microseconds")
         rows = [_trip_to_row(tf, now_utc) for tf in features]
         before = self.conn.total_changes
         with self.conn:
@@ -293,30 +304,6 @@ class SqliteStore:
     def get_meta(self) -> dict[str, str]:
         cur = self.conn.execute("SELECT key, value FROM schema_meta")
         return {row["key"]: row["value"] for row in cur.fetchall()}
-
-    def reconcile_sensor_epochs(self, config_epochs: Sequence[dict[str, Any]]) -> int:
-        """Sửa `sensor_epoch_id` cũ theo cấu hình hiện hành khi chạy phân tích/migration."""
-        by_car: dict[int, list[dict[str, Any]]] = {}
-        for epoch in config_epochs:
-            by_car.setdefault(int(epoch["car"]), []).append(epoch)
-        for epochs in by_car.values():
-            epochs.sort(key=lambda item: str(item["valid_from_local"]))
-        changes: list[tuple[Optional[str], str]] = []
-        for row in self.conn.execute("SELECT session_key, car, start_local, sensor_epoch_id FROM trip_features"):
-            expected = None
-            for epoch in by_car.get(int(row["car"]), []):
-                if str(epoch["valid_from_local"]) <= str(row["start_local"]):
-                    expected = str(epoch["epoch_id"])
-                else:
-                    break
-            if expected != row["sensor_epoch_id"]:
-                changes.append((expected, str(row["session_key"])))
-        with self.conn:
-            if changes:
-                self.conn.executemany(
-                    "UPDATE trip_features SET sensor_epoch_id = ? WHERE session_key = ?", changes
-                )
-        return len(changes)
 
     def list_all_trips(self) -> list[dict[str, Any]]:
         cur = self.conn.execute(

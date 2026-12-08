@@ -187,6 +187,15 @@ class TestW6Baseline(unittest.TestCase):
                 rebuilt = [(row["session_key"], row["metric_name"], row["severity"]) for row in store.list_anomalies()]
                 self.assertEqual(incremental, rebuilt)
 
+    def test_incremental_ingest_uses_timestamp_after_watermark(self):
+        """Chuyến mới không được có `ingested_at` bằng watermark do đồng hồ độ phân giải thô."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._store(Path(tmp) / "pdm.db") as store:
+                watermark = "2099-01-01T00:00:00.000000+00:00"
+                store.set_meta("last_analyze_utc", watermark)
+                store.insert_trip_features([make_trip(1)])
+                self.assertGreater(store.list_all_trips()[0]["ingested_at"], watermark)
+
     def test_m3_reconciles_stale_sensor_epoch(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self._store(Path(tmp) / "pdm.db") as store:
@@ -194,7 +203,7 @@ class TestW6Baseline(unittest.TestCase):
                 stale.sensor_epoch_id = "car1_vs01_nde_bearing_hub_v2"
                 stale.start_local = "2026-11-03T10:00:00.000"
                 store.insert_trip_features([stale])
-                changed = store.reconcile_sensor_epochs(CONFIG["sensor_mount_epochs"])
+                changed = store.reconcile_mount_epochs(_EPOCHS)
                 self.assertEqual(changed, 1)
                 self.assertEqual(store.list_all_trips()[0]["sensor_epoch_id"], "car1_vs01_junction_box_v1")
 

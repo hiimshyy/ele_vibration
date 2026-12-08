@@ -189,7 +189,7 @@ class AnomalyEngine:
             for item in (cfg.get("sensor_mount_epochs") or [])
         ]
         store.sync_mount_epochs(config_epochs)
-        store.reconcile_sensor_epochs(cfg.get("sensor_mount_epochs") or [])
+        store.reconcile_mount_epochs(config_epochs)
         trips = store.list_all_trips()
         meta = store.get_meta()
         last_analyze = meta.get("last_analyze_utc")
