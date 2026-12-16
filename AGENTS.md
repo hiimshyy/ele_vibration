@@ -19,6 +19,9 @@
   - Tầng `collector/` và `hardware/` **tuyệt đối chỉ dùng thư viện chuẩn của Python (`>=3.9`)** — không import `numpy`, `scipy`, `scikit-learn` hay thư viện ngoài. Giữ `dependencies = []` trong `pyproject.toml`.
   - Thư viện khoa học dữ liệu (`numpy`, `scipy`, `scikit-learn`) chỉ khai báo trong `[project.optional-dependencies]` (`pdm`, `ml`) cho tầng phân tích.
 - **Python & Quản lý môi trường**: Dùng `uv` với `python-preference = "system"` (`.venv/bin/python`, Python 3.11 trên Orange Pi).
+- **Quy trình Build & Triển khai (Không build trên Orange Pi)**:
+  - **Tuyệt đối không chạy build** (ví dụ build package/wheel/binary hoặc build dự án nặng) trực tiếp trên máy Orange Pi này.
+  - Khi thay đổi cần build, chỉ thực hiện **commit và push lên nhánh `main`**, sau đó thông báo cho người dùng để pull code về máy phát triển và build.
 - **Ngôn ngữ**: Giữ docstring, comment, thông báo CLI và tài liệu bằng tiếng Việt rõ ràng, nhất quán với codebase hiện tại.
 - **An toàn dữ liệu thu thập**:
   - Tuyệt đối không xóa, ghi đè hoặc sửa dữ liệu thực đã thu thập trong `data/sessions/car1/` và `data/sessions/car2/`.
