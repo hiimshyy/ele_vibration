@@ -91,7 +91,7 @@ class TestPhase3OpsAndML(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "pdm.db"
             with SqliteStore(db_path) as store:
-                self.assertEqual(store.schema_version, 2)
+                self.assertEqual(store.schema_version, 3)
                 store.sync_mount_epochs(
                     [SensorMountEpoch("car1_v1", 1, "VS01", "1970-01-01T00:00:00", "Vỏ")]
                 )

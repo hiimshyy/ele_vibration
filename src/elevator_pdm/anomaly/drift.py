@@ -110,7 +110,9 @@ def compute_daily_health_and_drift(
                 epoch_id = t.get("sensor_epoch_id")
                 va_val = t.get("vib_a_max")
                 if epoch_id and va_val is not None and int(t.get("n_vib_run") or 0) >= 2:
-                    bs = ctx.get_baseline("vibration", car, f"epoch:{epoch_id}", "vib_a_max", str(epoch_id))
+                    bs = ctx.lookup_vibration_baseline(
+                        car, str(epoch_id), direction, ff, ft, span, "vib_a_max"
+                    )
                     if bs is not None:
                         vib_z_list.append(modified_z_score(float(va_val), bs.median, bs.mad, 0.3))
 

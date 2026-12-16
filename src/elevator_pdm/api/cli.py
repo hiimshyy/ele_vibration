@@ -157,6 +157,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
             f"maint={c['maintenance_trips']}, fault={c['fault_trips']}, fire={c['fire_trips']}, "
             f"{hs}, rn={c['min_run_number']}..{c['max_run_number']}"
         )
+    if status["routes"]:
+        print("Tuyến sạch (top):")
+        for route in status["routes"]:
+            dispersion = "--" if route["dispersion_rel"] is None else f"{route['dispersion_rel']:.1%}"
+            flag = "PHÂN TÁN" if route["baseline_phan_tan"] else "OK"
+            if route["baseline_phan_tan"] is None:
+                flag = "chưa đủ baseline"
+            print(
+                f"  Car {route['car']} {route['floor_from']}->{route['floor_to']} "
+                f"sạch/ngày={route['clean_trips_per_active_day']}, MAD/median={dispersion} ({flag})"
+            )
     return 0
 
 
@@ -190,9 +201,14 @@ def _cmd_routes(args: argparse.Namespace) -> int:
         _dump_json(rows)
         return 0
     for r in rows:
+        dispersion = "--" if r["dispersion_rel"] is None else f"{r['dispersion_rel']:.1%}"
+        flag = "PHÂN TÁN" if r["baseline_phan_tan"] else "OK"
+        if r["baseline_phan_tan"] is None:
+            flag = "chưa đủ baseline"
         print(
             f"Car {r['car']} [{r['direction']:>4}] {r['floor_from']}->{r['floor_to']}: "
-            f"n={r['trip_count']:4d}, dur_avg={r['avg_duration_s']}s, "
+            f"n={r['trip_count']:4d}, sạch/ngày={r['clean_trips_per_active_day']}, "
+            f"MAD/median={dispersion} ({flag}), dur_avg={r['avg_duration_s']}s, "
             f"curr_avg={r['avg_current_max_abs']} (max={r['max_current_max_abs']}), "
             f"v_avg={r['avg_speed_max']}mm/s"
         )

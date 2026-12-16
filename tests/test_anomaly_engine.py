@@ -218,7 +218,11 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         )
 
         baselines = fit_baselines(trips, min_route_samples=20, min_sensor_samples=10)
-        ctx = EvaluationContext(baselines=baselines, min_route_samples=20)
+        ctx = EvaluationContext(
+            baselines=baselines,
+            min_route_samples=20,
+            config={"thresholds": {"statistical": {"duration_s": {"start_uncertainty_max_s": 86400.0}}}},
+        )
         det = StatisticalDetector()
 
         # 1. Chuyến bình thường ở cả epoch v1 và epoch v2 không bị báo giả
@@ -235,10 +239,15 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         evs_d = det.evaluate_trip(slow, ctx)
         self.assertTrue(any(e.metric_name == "duration_s" for e in evs_d))
 
-        # Nhưng nếu start_uncertainty_s quá lớn (30s do đứng yên lâu) -> không báo giả duration_s
+        # start_uncertainty lớn không tắt detector; duration hiệu dụng vẫn phải bị chấm.
         uncertain = _make_feature(302, duration_s=31.0, start_uncertainty_s=30.0).to_dict()
         evs_u = det.evaluate_trip(uncertain, ctx)
-        self.assertFalse(any(e.metric_name == "duration_s" for e in evs_u))
+        self.assertTrue(any(e.metric_name == "duration_s" for e in evs_u))
+
+        # Chuyến sạch với start_uncertainty lớn không phát duration false positive.
+        uncertain_clean = _make_feature(3021, duration_s=18.0, start_uncertainty_s=30.0).to_dict()
+        evs_clean = det.evaluate_trip(uncertain_clean, ctx)
+        self.assertFalse(any(e.metric_name == "duration_s" for e in evs_clean))
 
         # 4. Tiêm lỗi tụt tốc độ đỉnh (900 vs 1500 mm/s) -> bắt được speed_max
         slow_spd = _make_feature(303, speed_max=900.0).to_dict()
@@ -255,6 +264,33 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         evs_v = det.evaluate_trip(vib_spike, ctx)
         self.assertTrue(any(e.metric_name == "vib_a_max" for e in evs_v))
         self.assertTrue(any(e.metric_name == "vib_v_max" for e in evs_v))
+
+    def test_vibration_thresholds_skip_flags_and_candidate_label(self):
+        """Cấu hình thật phải điều khiển ngưỡng rung, trừ cờ board khỏi statistical."""
+        trips = [
+            _make_feature(
+                i,
+                vib_v_max=0.2 + (i % 3) * 0.05,
+                vib_a_max=0.3 + (i % 3) * 0.05,
+            ).to_dict()
+            for i in range(25)
+        ]
+        baselines = fit_baselines(trips, min_route_samples=20, min_sensor_samples=10)
+        config = json.loads((Path(__file__).parents[1] / "config" / "sensors.json").read_text(encoding="utf-8"))
+        ctx = EvaluationContext(baselines=baselines, config=config, min_route_samples=20)
+        detector = StatisticalDetector()
+
+        # Theo config thật, rung 1.0 mm/s so với nền ~0.25 mm/s phải vượt `vib_v_max`.
+        abnormal = _make_feature(500, vib_v_max=1.0, vib_a_max=0.4).to_dict()
+        events = detector.evaluate_trip(abnormal, ctx)
+        vibration = [event for event in events if event.metric_name == "vib_v_max"]
+        self.assertEqual(len(vibration), 1)
+        self.assertTrue(vibration[0].message.startswith("Ứng viên bất thường:"))
+
+        for flag in (TrafficFlag.OVERLOAD, TrafficFlag.REGISTER_GAP):
+            flagged = dict(abnormal)
+            flagged["traffic_flags"] = flag
+            self.assertEqual(detector.evaluate_trip(flagged, ctx), [])
 
     def test_heavy_load_current_gating_avoids_rush_hour_false_warnings(self):
         """Dòng giờ cao điểm sát p99 hoặc dưới sàn định mức không gây WARNING/CRITICAL giả."""

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -200,7 +200,18 @@ class SqliteStore:
         """Ghi theo lô các `TripFeature` (bỏ qua nếu trùng `session_key`)."""
         if not features:
             return 0
-        now_utc = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        now = datetime.now(timezone.utc)
+        last_ingested = self.conn.execute("SELECT MAX(ingested_at) FROM trip_features").fetchone()[0]
+        last_analyzed = self.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'last_analyze_utc'"
+        ).fetchone()
+        latest_watermark = max(
+            str(last_ingested or ""),
+            str(last_analyzed[0] if last_analyzed else ""),
+        )
+        if latest_watermark and now.isoformat(timespec="microseconds") <= latest_watermark:
+            now = datetime.fromisoformat(latest_watermark) + timedelta(microseconds=1)
+        now_utc = now.isoformat(timespec="microseconds")
         rows = [_trip_to_row(tf, now_utc) for tf in features]
         before = self.conn.total_changes
         with self.conn:
@@ -333,6 +344,146 @@ class SqliteStore:
     def count_baselines(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM baselines").fetchone()[0])
 
+    def count_controller_groups(self) -> int:
+        """Đếm regime controller riêng biệt, không đếm 5 metric là 5 nhóm."""
+        return int(self.conn.execute(
+            "SELECT COUNT(DISTINCT car || '|' || regime_key) FROM baselines "
+            "WHERE channel = 'controller'"
+        ).fetchone()[0])
+
+    def load_baselines(self) -> dict[str, Any]:
+        """Đọc baseline đã đóng băng từ SQLite để chấm tăng dần không học lại."""
+        from elevator_pdm.anomaly.base import BaselineStat
+
+        rows = self.conn.execute("SELECT * FROM baselines ORDER BY baseline_key").fetchall()
+        return {
+            str(row["baseline_key"]): BaselineStat(
+                baseline_key=str(row["baseline_key"]), channel=str(row["channel"]),
+                car=int(row["car"]), regime_key=str(row["regime_key"]),
+                sensor_epoch_id=row["sensor_epoch_id"], metric_name=str(row["metric_name"]),
+                sample_count=int(row["sample_count"]), median=float(row["median"]),
+                mad=float(row["mad"]), p95=row["p95"], p99=row["p99"],
+                updated_at=str(row["updated_at"]),
+            )
+            for row in rows
+        }
+
+    def list_anomaly_session_keys(self) -> set[str]:
+        """Trả về các chuyến đã có cảnh báo để loại khỏi lượt fit baseline kế tiếp."""
+        return {
+            str(row[0]) for row in self.conn.execute(
+                "SELECT DISTINCT session_key FROM anomalies WHERE session_key IS NOT NULL "
+                "AND severity IN ('WARNING', 'CRITICAL')"
+            ).fetchall()
+        }
+
+    def list_candidate_session_keys(self) -> set[str]:
+        """Mọi candidate hit là dữ liệu nghi ngờ, không được đưa vào fit đang học."""
+        return {
+            str(row[0]) for row in self.conn.execute(
+                "SELECT DISTINCT session_key FROM candidate_hits"
+            ).fetchall()
+        }
+
+    def clear_candidates(self) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM candidate_hits")
+            self.conn.execute("DELETE FROM anomaly_candidates")
+
+    @staticmethod
+    def _candidate_detected_at(value: str) -> datetime:
+        text = str(value).replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    def record_candidate(
+        self,
+        event: AnomalyEvent,
+        required_hits: int,
+        window_hours: float,
+        min_gap_minutes: float = 0.0,
+    ) -> bool:
+        """Ghi hit ứng viên trong cửa sổ thời gian; sau confirm mở được episode mới."""
+        if not event.session_key:
+            return True
+        context = event.context or {}
+        regime = str(context.get("regime_key") or "")
+        epoch = context.get("sensor_epoch_id")
+        candidate_key = "|".join((str(event.car), event.detector_name, event.channel,
+                                  event.metric_name, regime, str(epoch or "-")))
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        required = max(1, int(required_hits))
+        window_s = max(0.0, float(window_hours)) * 3600.0
+        min_gap_s = max(0.0, float(min_gap_minutes)) * 60.0
+        current_trip = self.conn.execute(
+            "SELECT run_number FROM trip_features WHERE session_key = ?", (event.session_key,)
+        ).fetchone()
+        if current_trip is None:
+            raise KeyError(f"Không tìm thấy trip của candidate: {event.session_key}")
+        current_run = current_trip["run_number"]
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT first_detected_at, last_detected_at, status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
+            ).fetchone()
+            if row is not None:
+                last_hit = self.conn.execute(
+                    "SELECT h.detected_at, t.run_number FROM candidate_hits h "
+                    "JOIN trip_features t ON t.session_key = h.session_key "
+                    "WHERE h.candidate_key = ? ORDER BY h.detected_at DESC LIMIT 1",
+                    (candidate_key,),
+                ).fetchone()
+                if last_hit is not None:
+                    if current_run is not None and current_run == last_hit["run_number"]:
+                        return False
+                    gap_s = abs((self._candidate_detected_at(event.detected_at) - self._candidate_detected_at(last_hit["detected_at"])).total_seconds())
+                    if gap_s < min_gap_s:
+                        return False
+            reset = row is not None and str(row["status"]) == "CONFIRMED"
+            if row is not None and not reset and window_s > 0.0:
+                elapsed = abs((self._candidate_detected_at(event.detected_at) - self._candidate_detected_at(row["first_detected_at"])).total_seconds())
+                reset = elapsed > window_s
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO anomaly_candidates (candidate_key, car, detector_name, channel, "
+                    "metric_name, regime_key, sensor_epoch_id, first_session_key, first_detected_at, "
+                    "last_session_key, last_detected_at, hit_count, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'PENDING', ?, ?)",
+                    (candidate_key, event.car, event.detector_name, event.channel, event.metric_name,
+                     regime, epoch, event.session_key, event.detected_at, event.session_key,
+                     event.detected_at, now, now),
+                )
+            elif reset:
+                self.conn.execute("DELETE FROM candidate_hits WHERE candidate_key = ?", (candidate_key,))
+                self.conn.execute(
+                    "UPDATE anomaly_candidates SET first_session_key = ?, first_detected_at = ?, "
+                    "last_session_key = ?, last_detected_at = ?, hit_count = 0, status = 'PENDING', "
+                    "confirmed_at = NULL, updated_at = ? WHERE candidate_key = ?",
+                    (event.session_key, event.detected_at, event.session_key, event.detected_at, now, candidate_key),
+                )
+            before = self.conn.total_changes
+            self.conn.execute(
+                "INSERT OR IGNORE INTO candidate_hits(candidate_key, session_key, detected_at) VALUES (?, ?, ?)",
+                (candidate_key, event.session_key, event.detected_at),
+            )
+            if self.conn.total_changes > before:
+                self.conn.execute(
+                    "UPDATE anomaly_candidates SET hit_count = hit_count + 1, last_session_key = ?, "
+                    "last_detected_at = ?, updated_at = ? WHERE candidate_key = ?",
+                    (event.session_key, event.detected_at, now, candidate_key),
+                )
+            current = self.conn.execute(
+                "SELECT hit_count, status FROM anomaly_candidates WHERE candidate_key = ?", (candidate_key,)
+            ).fetchone()
+            if str(current["status"]) == "PENDING" and int(current["hit_count"]) >= required:
+                self.conn.execute(
+                    "UPDATE anomaly_candidates SET status = 'CONFIRMED', confirmed_at = ?, updated_at = ? "
+                    "WHERE candidate_key = ?", (now, now, candidate_key),
+                )
+                return True
+        return False
+
     def clear_anomalies(self, only_daily: bool = False) -> None:
         with self.conn:
             if only_daily:
@@ -354,24 +505,17 @@ class SqliteStore:
             return 0
         sql = """
         INSERT INTO anomalies (
-            session_key, car, detected_at, detector_name, channel,
+            session_key, car, detected_at, created_at, detector_name, channel,
             severity, score, metric_name, observed_value, expected_value,
             message, context_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         rows = [
             (
-                e.session_key,
-                e.car,
-                e.detected_at,
-                e.detector_name,
-                e.channel,
-                e.severity,
-                e.score,
-                e.metric_name,
-                e.observed_value,
-                e.expected_value,
-                e.message,
+                e.session_key, e.car, e.detected_at, e.created_at or now,
+                e.detector_name, e.channel, e.severity, e.score, e.metric_name,
+                e.observed_value, e.expected_value, e.message,
                 json.dumps(e.context, ensure_ascii=False),
             )
             for e in events
@@ -404,6 +548,7 @@ class SqliteStore:
                     expected_value=r["expected_value"],
                     message=str(r["message"]),
                     context=ctx,
+                    created_at=str(r["created_at"]),
                 )
             )
         return out
@@ -540,32 +685,41 @@ class SqliteStore:
         self,
         car: Optional[int] = None,
         limit: int = 10,
+        dispersion_threshold: float = 0.10,
     ) -> list[dict[str, Any]]:
+        """Tổng hợp tuyến sạch kèm dispersion của baseline dòng theo tuyến."""
         where = "WHERE is_baseline_eligible = 1"
         params: list[Any] = []
         if car is not None:
             where += " AND car = ?"
             params.append(car)
-        params.append(limit)
+        params.extend([float(dispersion_threshold), limit])
         sql = f"""
-        SELECT
-            car,
-            direction,
-            floor_from,
-            floor_to,
-            COUNT(*) AS trip_count,
-            ROUND(AVG(duration_s), 2) AS avg_duration_s,
-            ROUND(AVG(current_max_abs), 1) AS avg_current_max_abs,
-            MAX(current_max_abs) AS max_current_max_abs,
-            ROUND(AVG(speed_max), 1) AS avg_speed_max
-        FROM trip_features
-        {where}
-        GROUP BY car, direction, floor_from, floor_to
-        ORDER BY trip_count DESC
+        WITH route_rows AS (
+            SELECT car, direction, floor_from, floor_to,
+                   COUNT(*) AS trip_count,
+                   COUNT(DISTINCT day_local) AS clean_trip_days,
+                   ROUND(COUNT(*) * 1.0 / NULLIF(COUNT(DISTINCT day_local), 0), 2) AS clean_trips_per_active_day,
+                   ROUND(AVG(duration_s), 2) AS avg_duration_s,
+                   ROUND(AVG(current_max_abs), 1) AS avg_current_max_abs,
+                   MAX(current_max_abs) AS max_current_max_abs,
+                   ROUND(AVG(speed_max), 1) AS avg_speed_max
+            FROM trip_features {where}
+            GROUP BY car, direction, floor_from, floor_to
+        )
+        SELECT r.*, b.sample_count AS baseline_sample_count,
+               b.median AS current_max_abs_median, b.mad AS current_max_abs_mad,
+               CASE WHEN b.median IS NULL OR b.median = 0 THEN NULL ELSE ROUND(b.mad / b.median, 4) END AS dispersion_rel,
+               CASE WHEN b.sample_count IS NULL OR b.median IS NULL OR b.median = 0 THEN NULL
+                    WHEN b.mad / b.median > ? THEN 1 ELSE 0 END AS baseline_phan_tan
+        FROM route_rows r
+        LEFT JOIN baselines b ON b.channel = 'controller' AND b.car = r.car
+          AND b.regime_key = ('route:' || r.direction || ':' || r.floor_from || '->' || r.floor_to)
+          AND b.sensor_epoch_id IS NULL AND b.metric_name = 'current_max_abs'
+        ORDER BY r.trip_count DESC, r.car ASC, r.direction ASC, r.floor_from ASC, r.floor_to ASC
         LIMIT ?
         """
-        cur = self.conn.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
     def get_trip(self, session_key: str) -> Optional[dict[str, Any]]:
         cur = self.conn.execute(
