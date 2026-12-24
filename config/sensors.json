@@ -91,7 +91,7 @@
         "med_mult": 1.35,
         "by_car": {
           "1": {"eps": 8.0, "min_delta": 50.0, "warn_z": 3.0, "p95_mult": 1.0, "med_mult": 1.35},
-          "2": {"eps": 8.0, "min_delta": 50.0, "warn_z": 2.0, "p95_mult": 1.235, "med_mult": 1.4}
+          "2": {"eps": 8.0, "min_delta": 50.0, "warn_z": 2.0, "p95_mult": 1.35, "med_mult": 1.4}
         }
       },
       "current_mean_abs": {
@@ -107,8 +107,8 @@
           "2": {"eps": 6.0, "min_delta": 160.0, "warn_z": 15.0, "p95_mult": 1.6, "med_mult": 3.0}
         }
       },
-      "duration_s": {"eps": 1.5, "min_delta": 4.0, "warn_z": 2.6, "critical_z": 8.0, "start_uncertainty_max_s": 10.0, "p99_gate": true},
-      "speed_max": {"eps": 44.5, "min_delta": 250.0, "warn_z": 4.5, "critical_z": 8.0, "min_floors": 2},
+      "duration_s": {"eps": 0.6, "min_delta": 4.0, "warn_z": 3.8, "critical_z": 8.0, "start_uncertainty_max_s": 86400.0, "p99_gate": true},
+      "speed_max": {"eps": 44.5, "min_delta": 200.0, "warn_z": 3.5, "critical_z": 8.0, "min_floors": 2},
       "temp_mean": {"eps": 1.5, "min_delta": 5.0, "warn_z": 4.0, "critical_z": 6.5},
       "vib_a_max": {"eps": 0.1, "min_delta": 0.3, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true},
       "vib_v_max": {"eps": 0.1, "min_delta": 0.3, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true}
