@@ -79,14 +79,22 @@ class EvaluationContext:
             return float(raw[key])
         return float(default)
 
-    def metric_thresholds(self, metric_name: str) -> dict[str, Any]:
-        """Trả về cấu hình detector thống kê của một đặc trưng."""
+    def metric_thresholds(
+        self, metric_name: str, car: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Trả về cấu hình detector thống kê của một đặc trưng (hỗ trợ ghi đè `by_car`)."""
         raw = self.config.get("thresholds") or {}
         statistical = raw.get("statistical")
         if isinstance(statistical, dict):
             values = statistical.get(metric_name)
             if isinstance(values, dict):
-                return values
+                merged = dict(values)
+                by_car = merged.get("by_car")
+                if car is not None and isinstance(by_car, dict):
+                    car_override = by_car.get(str(car))
+                    if isinstance(car_override, dict):
+                        merged.update(car_override)
+                return merged
         return {}
 
     def get_baseline(

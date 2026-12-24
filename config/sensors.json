@@ -1,5 +1,23 @@
 {
   "cars": [1, 2],
+  "car_profiles": {
+    "1": {
+      "label": "Thang A (Car 1)",
+      "regen_braking": true,
+      "extra_counterweight_blocks": 0,
+      "has_vibration_sensor": true,
+      "sensor_sn": "VS01",
+      "notes": "Có hãm tái sinh (chiều lên không tải dòng 8481 âm ~ -116 raw), đường cong gia tốc biến tần riêng và gắn ES-VS-01 trên cổ trụ gối ổ bi NDE."
+    },
+    "2": {
+      "label": "Thang B (Car 2)",
+      "regen_braking": false,
+      "extra_counterweight_blocks": 3,
+      "has_vibration_sensor": false,
+      "sensor_sn": null,
+      "notes": "Không hãm tái sinh (chiều lên dòng 8481 dương ~ +28 raw) và nóc cabin dằn thêm 3 cục bo đối trọng nên dòng nền thấp hơn hẳn Car 1; tốc độ/thời gian hành trình khác do thông số gia tốc biến tần."
+    }
+  },
   "machine": {
     "manufacturer": "FUJI ML ELEVATOR SDN.BHD",
     "model": "FJ01-B",
@@ -49,7 +67,9 @@
     "current_max_abs_dispersion_rel_threshold": 0.10,
     "frozen_after_fit": true,
     "freeze_min_controller_groups": 5,
-    "bootstrap_exclusion_z": 3.5
+    "freeze_min_clean_weekdays": 3,
+    "freeze_min_weekday_clean_trips": 10,
+    "bootstrap_exclusion_z": 8.0
   },
   "thresholds": {
     "rules": {
@@ -57,18 +77,38 @@
       "temp_crit_c": 75.0,
       "vib_v_warn_mm_s": 4.5,
       "vib_v_crit_mm_s": 7.1,
-      "current_max_warn_raw": 380.0,
-      "current_max_crit_raw": 460.0,
-      "current_mean_warn_raw": 240.0,
-      "current_mean_crit_raw": 310.0,
       "missing_vibration_min_ctrl_samples": 2,
       "missing_vibration_min_run_samples": 2
     },
     "statistical": {
-      "current_max_abs": {"eps": 8.0, "min_delta": 35.0, "warn_z": 3.0, "critical_z": 1000.0, "p99_gate": true},
-      "current_mean_abs": {"eps": 6.0, "min_delta": 25.0, "warn_z": 3.0, "critical_z": 1000.0, "p99_gate": true},
-      "duration_s": {"eps": 0.5, "min_delta": 2.0, "warn_z": 3.0, "critical_z": 8.0, "start_uncertainty_max_s": 86400.0, "p99_gate": true},
-      "speed_max": {"eps": 40.0, "min_delta": 150.0, "warn_z": 3.0, "critical_z": 8.0, "min_floors": 2},
+      "current_max_abs": {
+        "eps": 8.0,
+        "min_delta": 50.0,
+        "warn_z": 3.0,
+        "critical_z": 1000.0,
+        "p99_gate": false,
+        "p95_mult": 1.0,
+        "med_mult": 1.35,
+        "by_car": {
+          "1": {"eps": 8.0, "min_delta": 50.0, "warn_z": 3.0, "p95_mult": 1.0, "med_mult": 1.35},
+          "2": {"eps": 8.0, "min_delta": 50.0, "warn_z": 2.0, "p95_mult": 1.18, "med_mult": 1.4}
+        }
+      },
+      "current_mean_abs": {
+        "eps": 6.0,
+        "min_delta": 40.0,
+        "warn_z": 4.0,
+        "critical_z": 1000.0,
+        "p99_gate": false,
+        "p95_mult": 1.0,
+        "med_mult": 1.5,
+        "by_car": {
+          "1": {"eps": 6.0, "min_delta": 40.0, "warn_z": 4.0, "p95_mult": 1.0, "med_mult": 1.5},
+          "2": {"eps": 6.0, "min_delta": 160.0, "warn_z": 15.0, "p95_mult": 1.6, "med_mult": 3.0}
+        }
+      },
+      "duration_s": {"eps": 0.6, "min_delta": 4.0, "warn_z": 4.5, "critical_z": 15.0, "start_uncertainty_max_s": 86400.0, "p99_gate": true},
+      "speed_max": {"eps": 40.0, "min_delta": 150.0, "warn_z": 3.0, "critical_z": 8.0, "min_floors": 3},
       "temp_mean": {"eps": 1.5, "min_delta": 5.0, "warn_z": 4.0, "critical_z": 6.5},
       "vib_a_max": {"eps": 0.1, "min_delta": 0.3, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true},
       "vib_v_max": {"eps": 0.1, "min_delta": 0.3, "warn_z": 3.0, "critical_z": 5.0, "p99_gate": true}

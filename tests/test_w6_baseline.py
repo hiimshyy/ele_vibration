@@ -242,6 +242,101 @@ class TestW6Baseline(unittest.TestCase):
                 engine.run(store, config=CONFIG)
                 self.assertTrue(any(row["metric_name"] == "speed_max" and row["severity"] == "CRITICAL" for row in store.list_anomalies()))
 
+    def test_v03a_baseline_freezes_after_three_clean_weekdays_and_reproduces(self):
+        """v0.3a #15 + AC-REP-01: chỉ đóng băng sau >= 3 ngày thường (T2–T6) sạch và tái lập khi --rebuild."""
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        def trip_on_day(
+            idx: int, day: str, current: float, floor_from: int = 1, floor_to: int = 5
+        ) -> TripFeature:
+            base = make_trip(idx, current=current, floor_from=floor_from, floor_to=floor_to)
+            hour, minute = divmod(idx % 120, 60)
+            sid = f"{day}T{8 + hour:02d}-{minute:02d}-00"
+            epoch_ms = int(datetime.fromisoformat(f"{day}T{8 + hour:02d}:{minute:02d}:00+07:00").timestamp() * 1000)
+            return replace(
+                base,
+                session_key=f"car1/{sid}_{idx}.json",
+                session_id=sid,
+                source_file=f"car1/{sid}_{idx}.json",
+                day_local=day,
+                start_ms=epoch_ms,
+                end_ms=epoch_ms + 18000,
+                start_local=f"{day}T{8 + hour:02d}:{minute:02d}:00.000",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._store(Path(tmp) / "pdm.db") as store:
+                engine = AnomalyEngine()
+                # Ngày 1: Thứ 4 (2026-12-02) - 22 chuyến sạch dòng ~190 -> vẫn đang learning
+                store.insert_trip_features([trip_on_day(i, "2026-12-02", 190.0) for i in range(22)])
+                engine.run(store, config=CONFIG)
+                self.assertEqual(store.get_meta()["baseline_freeze_status"], "learning")
+
+                # Ngày 2: Thứ 7 (2026-12-05) & CN (2026-12-06) - cuối tuần KHÔNG tính vào 3 ngày thường
+                store.insert_trip_features([trip_on_day(100 + i, "2026-12-05", 200.0) for i in range(15)])
+                store.insert_trip_features([trip_on_day(200 + i, "2026-12-06", 200.0) for i in range(15)])
+                engine.run(store, config=CONFIG)
+                self.assertEqual(store.get_meta()["baseline_freeze_status"], "learning")
+
+                # Ngày thường thứ 2: Thứ 2 (2026-12-07) - baseline tạm vẫn được cập nhật (chưa khóa)
+                store.insert_trip_features([trip_on_day(300 + i, "2026-12-07", 205.0) for i in range(20)])
+                engine.run(store, config=CONFIG)
+                self.assertEqual(store.get_meta()["baseline_freeze_status"], "learning")
+
+                # Ngày thường thứ 3: Thứ 3 (2026-12-08) - đủ 3 ngày thường (T2-T6) -> đóng băng!
+                store.insert_trip_features([trip_on_day(400 + i, "2026-12-08", 210.0) for i in range(20)])
+                engine.run(store, config=CONFIG)
+                self.assertEqual(store.get_meta()["baseline_freeze_status"], "frozen")
+                frozen_bs = store.load_baselines()
+                frozen_curr_med = next(
+                    v.median for v in frozen_bs.values()
+                    if v.metric_name == "current_max_abs" and v.regime_key == "route:up:1->5"
+                )
+
+                # Ngày thường thứ 4: Thứ 4 (2026-12-09) có 30 chuyến dòng 260 ở route 1->5 -> KHÔNG được làm trôi baseline
+                # và có 20 chuyến ở route mới 2->8 trưởng thành sau cutoff -> đóng băng đủ cả 5 metric controller
+                # đồng thời kiểm tra AC-PERF-01: incremental không gọi list_all_trips()
+                batch_day4 = [trip_on_day(500 + i, "2026-12-09", 260.0) for i in range(30)] + [
+                    trip_on_day(600 + i, "2026-12-09", 180.0, floor_from=2, floor_to=8) for i in range(20)
+                ]
+                store.insert_trip_features(batch_day4)
+                with patch.object(store, "list_all_trips", side_effect=AssertionError("Không được quét toàn bộ lịch sử!")):
+                    res_inc = engine.run(store, config=CONFIG, rebuild=False)
+                self.assertEqual(res_inc.mode, "incremental")
+                self.assertEqual(res_inc.trips_evaluated, 50)
+
+                after_inc_bs = store.load_baselines()
+                after_inc_med = next(
+                    v.median for v in after_inc_bs.values()
+                    if v.metric_name == "current_max_abs" and v.regime_key == "route:up:1->5"
+                )
+                self.assertEqual(after_inc_med, frozen_curr_med)
+                late_route_metrics = {
+                    v.metric_name for v in after_inc_bs.values()
+                    if v.regime_key == "route:up:2->8"
+                }
+                self.assertEqual(
+                    late_route_metrics,
+                    {"duration_s", "current_max_abs", "current_mean_abs", "current_rms_proxy", "speed_max"},
+                )
+                inc_health = [(d["day_local"], d["health_score"]) for d in store.get_daily_health(days=20)]
+
+                # AC-REP-01: --rebuild trên DB đã tích lũy nhiều ngày vẫn tái lập đúng baseline & daily_health
+                engine.run(store, config=CONFIG, rebuild=True)
+                rebuilt_bs = store.load_baselines()
+                rebuilt_med = next(
+                    v.median for v in rebuilt_bs.values()
+                    if v.metric_name == "current_max_abs" and v.regime_key == "route:up:1->5"
+                )
+                self.assertEqual(rebuilt_med, frozen_curr_med)
+                self.assertEqual(
+                    {v.metric_name for v in rebuilt_bs.values() if v.regime_key == "route:up:2->8"},
+                    late_route_metrics,
+                )
+                rebuilt_health = [(d["day_local"], d["health_score"]) for d in store.get_daily_health(days=20)]
+                self.assertEqual(inc_health, rebuilt_health)
+
 
 if __name__ == "__main__":
     unittest.main()

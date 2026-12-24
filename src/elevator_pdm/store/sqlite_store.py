@@ -167,28 +167,40 @@ class SqliteStore:
         return [dict(r) for r in cur.fetchall()]
 
     def reconcile_mount_epochs(self, epochs: Sequence[SensorMountEpoch]) -> int:
-        """Cập nhật lại `sensor_epoch_id` cho các phiên đã ingest khi `config/sensors.json` thêm mốc mới."""
+        """Cập nhật lại `sensor_epoch_id` theo khoảng thời gian bằng SQL (AC-PERF-01)."""
         if not epochs:
             return 0
-        cars = sorted({ep.car for ep in epochs})
-        placeholders = ",".join("?" for _ in cars)
-        cur = self.conn.execute(
-            f"SELECT session_key, car, start_local, sensor_epoch_id "
-            f"FROM trip_features WHERE car IN ({placeholders})",
-            cars,
-        )
-        updates: list[tuple[Optional[str], str]] = []
-        for row in cur.fetchall():
-            expected = resolve_mount_epoch(int(row["car"]), row["start_local"], epochs)
-            if expected != row["sensor_epoch_id"]:
-                updates.append((expected, str(row["session_key"])))
-        if updates:
-            with self.conn:
-                self.conn.executemany(
-                    "UPDATE trip_features SET sensor_epoch_id = ? WHERE session_key = ?",
-                    updates,
+        by_car: dict[int, dict[str, str]] = {}
+        for ep in epochs:
+            by_car.setdefault(int(ep.car), {})[ep.valid_from_local] = ep.epoch_id
+        before = self.conn.total_changes
+        with self.conn:
+            for car, vf_map in sorted(by_car.items()):
+                intervals = sorted(vf_map.items(), key=lambda item: item[0])
+                earliest = intervals[0][0]
+                self.conn.execute(
+                    "UPDATE trip_features SET sensor_epoch_id = NULL "
+                    "WHERE car = ? AND (start_local = '' OR start_local < ?) "
+                    "AND sensor_epoch_id IS NOT NULL",
+                    (car, earliest),
                 )
-        return len(updates)
+                for idx, (vf_start, epoch_id) in enumerate(intervals):
+                    if idx + 1 < len(intervals):
+                        vf_end = intervals[idx + 1][0]
+                        self.conn.execute(
+                            "UPDATE trip_features SET sensor_epoch_id = ? "
+                            "WHERE car = ? AND start_local >= ? AND start_local < ? "
+                            "AND COALESCE(sensor_epoch_id, '') != ?",
+                            (epoch_id, car, vf_start, vf_end, epoch_id),
+                        )
+                    else:
+                        self.conn.execute(
+                            "UPDATE trip_features SET sensor_epoch_id = ? "
+                            "WHERE car = ? AND start_local >= ? "
+                            "AND COALESCE(sensor_epoch_id, '') != ?",
+                            (epoch_id, car, vf_start, epoch_id),
+                        )
+        return self.conn.total_changes - before
 
     # ---- Ingest tăng dần ----
 
@@ -310,6 +322,81 @@ class SqliteStore:
             "SELECT * FROM trip_features ORDER BY start_ms ASC, session_key ASC"
         )
         return [dict(r) for r in cur.fetchall()]
+
+    def list_trips_since(self, watermark: str) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM trip_features WHERE ingested_at > ? ORDER BY start_ms ASC, session_key ASC",
+            (watermark,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def list_trips_from_day(self, min_day: str) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM trip_features WHERE day_local >= ? ORDER BY start_ms ASC, session_key ASC",
+            (min_day,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def list_trips_for_car(self, car: int) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM trip_features WHERE car = ? ORDER BY start_ms ASC, session_key ASC",
+            (car,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def list_trips_for_route(
+        self,
+        car: int,
+        direction: str,
+        floor_from: int,
+        floor_to: int,
+    ) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM trip_features "
+            "WHERE car = ? AND direction = ? AND floor_from = ? AND floor_to = ? "
+            "ORDER BY start_ms ASC, session_key ASC",
+            (car, direction, floor_from, floor_to),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def list_trips_for_epoch(self, car: int, sensor_epoch_id: str) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM trip_features "
+            "WHERE car = ? AND sensor_epoch_id = ? "
+            "ORDER BY start_ms ASC, session_key ASC",
+            (car, sensor_epoch_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def list_clean_day_counts(self) -> list[tuple[int, str, int]]:
+        cur = self.conn.execute(
+            "SELECT car, day_local, COUNT(*) AS n FROM trip_features "
+            "WHERE is_baseline_eligible = 1 AND day_local != '' "
+            "GROUP BY car, day_local ORDER BY car ASC, day_local ASC"
+        )
+        return [(int(r["car"]), str(r["day_local"]), int(r["n"])) for r in cur.fetchall()]
+
+    def list_clean_peer_samples_before(
+        self, max_day_exclusive: str
+    ) -> dict[tuple[int, str], tuple[list[float], list[float]]]:
+        """Truy vấn nhẹ 4 cột để dựng median ngày lịch sử cho peer comparison khi nâng cấp DB cũ."""
+        cur = self.conn.execute(
+            "SELECT car, day_local, current_max_abs, duration_s FROM trip_features "
+            "WHERE is_baseline_eligible = 1 AND day_local != '' AND day_local < ?",
+            (max_day_exclusive,),
+        )
+        out: dict[tuple[int, str], tuple[list[float], list[float]]] = {}
+        for r in cur.fetchall():
+            key = (int(r["car"]), str(r["day_local"]))
+            pair = out.get(key)
+            if pair is None:
+                pair = ([], [])
+                out[key] = pair
+            if r["current_max_abs"] is not None:
+                pair[0].append(float(r["current_max_abs"]))
+            if r["duration_s"] is not None:
+                pair[1].append(float(r["duration_s"]))
+        return out
 
     def replace_baselines(self, stats: Sequence[Any]) -> int:
         sql = """
@@ -524,10 +611,17 @@ class SqliteStore:
             self.conn.executemany(sql, rows)
         return len(rows)
 
-    def load_trip_anomaly_events(self) -> list[AnomalyEvent]:
-        cur = self.conn.execute(
-            "SELECT * FROM anomalies WHERE session_key IS NOT NULL ORDER BY detected_at ASC, id ASC"
-        )
+    def load_trip_anomaly_events(self, min_day: Optional[str] = None) -> list[AnomalyEvent]:
+        if min_day is not None:
+            cur = self.conn.execute(
+                "SELECT * FROM anomalies WHERE session_key IS NOT NULL "
+                "AND substr(detected_at, 1, 10) >= ? ORDER BY detected_at ASC, id ASC",
+                (min_day,),
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM anomalies WHERE session_key IS NOT NULL ORDER BY detected_at ASC, id ASC"
+            )
         out: list[AnomalyEvent] = []
         for r in cur.fetchall():
             try:
@@ -553,9 +647,39 @@ class SqliteStore:
             )
         return out
 
-    def replace_daily_health(self, records: Sequence[DailyHealth]) -> int:
+    def count_daily_anomalies(self) -> int:
+        return int(
+            self.conn.execute("SELECT COUNT(*) FROM anomalies WHERE session_key IS NULL").fetchone()[0]
+        )
+
+    def clear_daily_anomalies_from(self, min_day: str) -> None:
+        """Xóa cảnh báo ngày từ `min_day` trở đi và `peer_comparison` để cập nhật tăng dần."""
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM anomalies WHERE session_key IS NULL "
+                "AND (substr(detected_at, 1, 10) >= ? OR detector_name = 'peer_comparison')",
+                (min_day,),
+            )
+
+    def load_daily_health_rows(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM daily_health ORDER BY day_local ASC, car ASC"
+        )
+        out: list[dict[str, Any]] = []
+        for r in cur.fetchall():
+            item = dict(r)
+            try:
+                item["summary"] = json.loads(item.pop("summary_json") or "{}")
+            except json.JSONDecodeError:
+                item["summary"] = {}
+            out.append(item)
+        return out
+
+    def upsert_daily_health(
+        self, records: Sequence[DailyHealth], min_day: Optional[str] = None
+    ) -> int:
         sql = """
-        INSERT INTO daily_health (
+        INSERT OR REPLACE INTO daily_health (
             day_car_key, day_local, car, total_trips, clean_trips,
             maintenance_trips, fault_trips, anomaly_warn_count, anomaly_crit_count,
             health_score, temp_mean, current_drift_z, duration_drift_z, vib_drift_z,
@@ -583,10 +707,16 @@ class SqliteStore:
             for d in records
         ]
         with self.conn:
-            self.conn.execute("DELETE FROM daily_health")
+            if min_day is None:
+                self.conn.execute("DELETE FROM daily_health")
+            else:
+                self.conn.execute("DELETE FROM daily_health WHERE day_local >= ?", (min_day,))
             if rows:
                 self.conn.executemany(sql, rows)
         return len(rows)
+
+    def replace_daily_health(self, records: Sequence[DailyHealth]) -> int:
+        return self.upsert_daily_health(records, min_day=None)
 
     def get_anomaly_summary(self) -> dict[str, int]:
         cur = self.conn.execute(
@@ -608,26 +738,105 @@ class SqliteStore:
         valid = ("true_positive", "false_positive", "maintenance", "ignored")
         if label not in valid:
             raise ValueError(f"Nhãn phản hồi không hợp lệ: {label} (chấp nhận {valid})")
-        exists = self.conn.execute(
-            "SELECT id FROM anomalies WHERE id = ?", (anomaly_id,)
+        row = self.conn.execute(
+            "SELECT id, session_key, car, detected_at, detector_name, metric_name "
+            "FROM anomalies WHERE id = ?",
+            (anomaly_id,),
         ).fetchone()
-        if exists is None:
+        if row is None:
             raise KeyError(f"Không tìm thấy cảnh báo id={anomaly_id}")
         now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self.conn:
             cur = self.conn.execute(
-                "INSERT INTO anomaly_feedback (anomaly_id, label, note, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (anomaly_id, label, note, now_utc),
+                "INSERT INTO anomaly_feedback ("
+                "anomaly_id, session_key, car, detected_at, detector_name, metric_name, "
+                "label, note, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    anomaly_id,
+                    row["session_key"],
+                    int(row["car"]),
+                    str(row["detected_at"]),
+                    str(row["detector_name"]),
+                    str(row["metric_name"]),
+                    label,
+                    note,
+                    now_utc,
+                ),
             )
             fid = int(cur.lastrowid)
         return {
             "id": fid,
             "anomaly_id": anomaly_id,
+            "session_key": row["session_key"],
+            "car": int(row["car"]),
+            "detected_at": str(row["detected_at"]),
+            "detector_name": str(row["detector_name"]),
+            "metric_name": str(row["metric_name"]),
             "label": label,
             "note": note,
             "created_at": now_utc,
         }
+
+    def backfill_feedback_metadata(self) -> int:
+        """Đồng bộ thông tin định danh logic của các nhãn cũ trước khi xóa/rebuild bảng `anomalies`."""
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE anomaly_feedback
+                   SET session_key = COALESCE(session_key, (SELECT a.session_key FROM anomalies a WHERE a.id = anomaly_feedback.anomaly_id)),
+                       car = COALESCE(car, (SELECT a.car FROM anomalies a WHERE a.id = anomaly_feedback.anomaly_id)),
+                       detected_at = COALESCE(detected_at, (SELECT a.detected_at FROM anomalies a WHERE a.id = anomaly_feedback.anomaly_id)),
+                       detector_name = COALESCE(detector_name, (SELECT a.detector_name FROM anomalies a WHERE a.id = anomaly_feedback.anomaly_id)),
+                       metric_name = COALESCE(metric_name, (SELECT a.metric_name FROM anomalies a WHERE a.id = anomaly_feedback.anomaly_id))
+                   WHERE anomaly_id IS NOT NULL
+                     AND (detected_at IS NULL OR detector_name IS NULL OR metric_name IS NULL OR car IS NULL)"""
+            )
+            return int(cur.rowcount or 0)
+
+    def relink_feedback(self) -> int:
+        """Khớp lại `anomaly_id` trong `anomaly_feedback` sau `analyze --rebuild` (R-M5)."""
+        feedback_rows = self.conn.execute(
+            "SELECT id, session_key, car, detected_at, detector_name, metric_name "
+            "FROM anomaly_feedback ORDER BY id ASC"
+        ).fetchall()
+        if not feedback_rows:
+            return 0
+        anomaly_rows = self.conn.execute(
+            "SELECT id, session_key, car, detected_at, detector_name, metric_name "
+            "FROM anomalies ORDER BY id ASC"
+        ).fetchall()
+        lookup: dict[tuple[str, Optional[int], Optional[str], Optional[str], Optional[str]], int] = {}
+        for a in anomaly_rows:
+            key = (
+                str(a["session_key"] or ""),
+                int(a["car"]) if a["car"] is not None else None,
+                a["detected_at"],
+                a["detector_name"],
+                a["metric_name"],
+            )
+            lookup.setdefault(key, int(a["id"]))
+
+        updates: list[tuple[Optional[int], int]] = []
+        matched = 0
+        for fb in feedback_rows:
+            key = (
+                str(fb["session_key"] or ""),
+                int(fb["car"]) if fb["car"] is not None else None,
+                fb["detected_at"],
+                fb["detector_name"],
+                fb["metric_name"],
+            )
+            new_aid = lookup.get(key)
+            if new_aid is not None:
+                matched += 1
+            updates.append((new_aid, int(fb["id"])))
+
+        with self.conn:
+            self.conn.executemany(
+                "UPDATE anomaly_feedback SET anomaly_id = ? WHERE id = ?",
+                updates,
+            )
+        return matched
 
     def list_feedback(
         self,

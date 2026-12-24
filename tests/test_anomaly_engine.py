@@ -335,6 +335,55 @@ class TestStatisticalAndMountEpochs(unittest.TestCase):
         self.assertTrue(any(e.metric_name == "current_max_abs" and e.severity == "CRITICAL" for e in evs_x))
         self.assertTrue(any(e.metric_name == "current_mean_abs" and e.severity == "CRITICAL" for e in evs_x))
 
+    def test_l1_car2_low_baseline_and_real_config_without_shared_380_floor(self):
+        """L1: cấu hình thật bỏ sàn chung 380/460 và bắt được dòng x2.0/x2.5 trên Car 2 (không tính INFO)."""
+        config = json.loads((Path(__file__).parents[1] / "config" / "sensors.json").read_text(encoding="utf-8"))
+        rules_cfg = config["thresholds"]["rules"]
+        self.assertNotIn("current_max_warn_raw", rules_cfg)
+        self.assertNotIn("current_mean_warn_raw", rules_cfg)
+        self.assertIn("car_profiles", config)
+        self.assertTrue(config["car_profiles"]["1"]["regen_braking"])
+        self.assertFalse(config["car_profiles"]["2"]["regen_braking"])
+        self.assertEqual(config["car_profiles"]["2"]["extra_counterweight_blocks"], 3)
+
+        trips = []
+        for i in range(30):
+            trips.append(
+                _make_feature(
+                    i,
+                    car=2,
+                    current_max_abs=105.0 + (i % 5) * 3.0,
+                    current_mean_abs=42.0 + (i % 5) * 2.0,
+                ).to_dict()
+            )
+            trips.append(
+                _make_feature(
+                    100 + i,
+                    car=1,
+                    current_max_abs=190.0 + (i % 5) * 4.0,
+                    current_mean_abs=95.0 + (i % 5) * 3.0,
+                ).to_dict()
+            )
+        baselines = fit_baselines(trips, min_route_samples=20, min_sensor_samples=10)
+        ctx = EvaluationContext(baselines=baselines, config=config, min_route_samples=20)
+        det = StatisticalDetector()
+
+        # Car 2 dòng x2.0 (210 < 380) và x2.5 (262.5 < 380) phải phát WARNING/CRITICAL (không phải INFO)
+        c2_x2 = _make_feature(501, car=2, current_max_abs=210.0, current_mean_abs=84.0).to_dict()
+        evs_c2_x2 = [e for e in det.evaluate_trip(c2_x2, ctx) if e.severity != "INFO"]
+        self.assertTrue(any(e.metric_name == "current_max_abs" for e in evs_c2_x2))
+
+        c2_x25 = _make_feature(502, car=2, current_max_abs=262.5, current_mean_abs=105.0).to_dict()
+        evs_c2_x25 = [e for e in det.evaluate_trip(c2_x25, ctx) if e.severity != "INFO"]
+        self.assertTrue(any(e.metric_name == "current_max_abs" for e in evs_c2_x25))
+
+        # Car 1 dòng bình thường / nhẹ (230) không báo giả; x2.0 (380) bắt được WARNING
+        c1_ok = _make_feature(503, car=1, current_max_abs=230.0, current_mean_abs=115.0).to_dict()
+        self.assertEqual(det.evaluate_trip(c1_ok, ctx), [])
+        c1_x2 = _make_feature(504, car=1, current_max_abs=380.0, current_mean_abs=190.0).to_dict()
+        evs_c1_x2 = [e for e in det.evaluate_trip(c1_x2, ctx) if e.severity != "INFO"]
+        self.assertTrue(any(e.metric_name == "current_max_abs" for e in evs_c1_x2))
+
 
 class TestDriftAndEngineIntegration(unittest.TestCase):
     def test_ewma_drift_and_peer_comparison(self):

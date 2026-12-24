@@ -91,7 +91,7 @@ class TestPhase3OpsAndML(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "pdm.db"
             with SqliteStore(db_path) as store:
-                self.assertEqual(store.schema_version, 3)
+                self.assertEqual(store.schema_version, 4)
                 store.sync_mount_epochs(
                     [SensorMountEpoch("car1_v1", 1, "VS01", "1970-01-01T00:00:00", "Vỏ")]
                 )
@@ -128,6 +128,153 @@ class TestPhase3OpsAndML(unittest.TestCase):
                     store.add_feedback(aid, "invalid_label")
                 with self.assertRaises(KeyError):
                     store.add_feedback(999999, "false_positive")
+
+    def test_feedback_survives_rebuild_and_relinks_bidirectional(self):
+        """R-M5: nhãn feedback không bị xóa khi `--rebuild` và khớp lại 2 chiều."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pdm.db"
+            # 1) Kiểm tra nâng cấp từ DB v3 cũ có ON DELETE CASCADE
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE sensor_mount_epochs (
+                    epoch_id TEXT PRIMARY KEY, car INTEGER NOT NULL, sensor_sn TEXT NOT NULL,
+                    valid_from_local TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
+                    axis_orientation TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE trip_features (
+                    session_key TEXT PRIMARY KEY, car INTEGER NOT NULL, session_id TEXT NOT NULL,
+                    run_number INTEGER, source_file TEXT NOT NULL, day_local TEXT NOT NULL,
+                    start_ms INTEGER NOT NULL, end_ms INTEGER, start_local TEXT NOT NULL, duration_s REAL,
+                    direction TEXT, floor_from INTEGER, floor_to INTEGER, floors_traveled INTEGER,
+                    height_from_cm INTEGER, height_to_cm INTEGER, height_delta_cm INTEGER,
+                    traffic_flags INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0,
+                    is_baseline_eligible INTEGER NOT NULL DEFAULT 0,
+                    sensor_epoch_id TEXT REFERENCES sensor_mount_epochs(epoch_id),
+                    n_ctrl_run INTEGER NOT NULL DEFAULT 0, speed_max REAL, speed_p90 REAL,
+                    current_max_abs REAL, current_mean_abs REAL, current_rms_proxy REAL,
+                    current_signed_mean REAL, voltage_max REAL, leveling_ratio REAL, current_speed_ratio REAL,
+                    temp_mean REAL, temp_max REAL, temp_delta_in_trip REAL,
+                    n_vib_total INTEGER NOT NULL DEFAULT 0, n_vib_run INTEGER NOT NULL DEFAULT 0,
+                    vib_v_max REAL, vib_v_p90 REAL, vib_a_max REAL, vib_a_p90 REAL, vib_p_max REAL,
+                    vib_nonzero_ratio REAL, start_uncertainty_s REAL, stop_uncertainty_s REAL,
+                    run_counter_delta INTEGER, passenger_count_ext INTEGER, ingested_at TEXT NOT NULL
+                );
+                CREATE TABLE baselines (
+                    baseline_key TEXT PRIMARY KEY, channel TEXT NOT NULL, car INTEGER NOT NULL,
+                    regime_key TEXT NOT NULL, sensor_epoch_id TEXT, metric_name TEXT NOT NULL,
+                    sample_count INTEGER NOT NULL, median REAL NOT NULL, mad REAL NOT NULL,
+                    p95 REAL, p99 REAL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE anomalies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_key TEXT REFERENCES trip_features(session_key),
+                    car INTEGER NOT NULL, detected_at TEXT NOT NULL, created_at TEXT NOT NULL,
+                    detector_name TEXT NOT NULL, channel TEXT NOT NULL, severity TEXT NOT NULL, score REAL NOT NULL,
+                    metric_name TEXT NOT NULL, observed_value REAL, expected_value REAL,
+                    message TEXT NOT NULL, context_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE anomaly_candidates (
+                    candidate_key TEXT PRIMARY KEY, car INTEGER NOT NULL, detector_name TEXT NOT NULL,
+                    channel TEXT NOT NULL, metric_name TEXT NOT NULL, regime_key TEXT NOT NULL DEFAULT '',
+                    sensor_epoch_id TEXT, first_session_key TEXT NOT NULL, first_detected_at TEXT NOT NULL,
+                    last_session_key TEXT NOT NULL, last_detected_at TEXT NOT NULL, hit_count INTEGER NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFIRMED')), created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, confirmed_at TEXT
+                );
+                CREATE TABLE candidate_hits (
+                    candidate_key TEXT NOT NULL REFERENCES anomaly_candidates(candidate_key) ON DELETE CASCADE,
+                    session_key TEXT NOT NULL REFERENCES trip_features(session_key) ON DELETE CASCADE,
+                    detected_at TEXT NOT NULL, PRIMARY KEY(candidate_key, session_key)
+                );
+                CREATE TABLE daily_health (
+                    day_car_key TEXT PRIMARY KEY, day_local TEXT NOT NULL, car INTEGER NOT NULL,
+                    total_trips INTEGER NOT NULL, clean_trips INTEGER NOT NULL, maintenance_trips INTEGER NOT NULL,
+                    fault_trips INTEGER NOT NULL, anomaly_warn_count INTEGER NOT NULL DEFAULT 0,
+                    anomaly_crit_count INTEGER NOT NULL DEFAULT 0, health_score REAL, temp_mean REAL,
+                    current_drift_z REAL, duration_drift_z REAL, vib_drift_z REAL,
+                    summary_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE anomaly_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    anomaly_id INTEGER NOT NULL REFERENCES anomalies(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL CHECK (label IN ('true_positive', 'false_positive', 'maintenance', 'ignored')),
+                    note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.close()
+
+            with SqliteStore(db_path) as store:
+                self.assertEqual(store.schema_version, 4)
+                self.assertEqual(store.conn.execute("PRAGMA foreign_key_list(anomaly_feedback)").fetchall(), [])
+
+                store.sync_mount_epochs(
+                    [SensorMountEpoch("car1_v1", 1, "VS01", "1970-01-01T00:00:00", "Vỏ")]
+                )
+                normal = [_make_trip_feature(i) for i in range(22)]
+                bad = _make_trip_feature(99, current_max_abs=450.0, current_mean_abs=300.0)
+                store.insert_trip_features(normal + [bad])
+
+                cfg_low = {
+                    "thresholds": {
+                        "statistical": {
+                            "current_max_abs": {
+                                "eps": 8.0,
+                                "min_delta": 50.0,
+                                "warn_z": 3.0,
+                                "critical_z": 4.0,
+                                "p99_gate": True,
+                            }
+                        }
+                    }
+                }
+                engine = AnomalyEngine(detectors=[RuleBasedDetector(), StatisticalDetector()])
+                engine.run(store, config=cfg_low, rebuild=True)
+
+                anoms = store.list_anomalies()
+                target = next(a for a in anoms if a["metric_name"] == "current_max_abs")
+                old_id = target["id"]
+                store.add_feedback(old_id, "maintenance", "Kiểm tra bảo trì biến tần")
+
+                # Chiều 1: --rebuild tạo anomaly id mới -> feedback vẫn còn và tự khớp lại
+                engine.run(store, config=cfg_low, rebuild=True)
+                anoms_rebuilt = store.list_anomalies()
+                rebuilt_target = next(a for a in anoms_rebuilt if a["metric_name"] == "current_max_abs")
+                self.assertNotEqual(rebuilt_target["id"], old_id)
+                self.assertEqual(rebuilt_target["feedback_label"], "maintenance")
+                self.assertEqual(rebuilt_target["feedback_note"], "Kiểm tra bảo trì biến tần")
+                self.assertEqual(store.list_feedback()[0]["anomaly_id"], rebuilt_target["id"])
+
+                # Chiều 2: --rebuild với ngưỡng cao hơn làm anomaly biến mất -> feedback vẫn được giữ (unlinked),
+                # sau đó --rebuild lại với ngưỡng cũ -> feedback tự khớp lại với anomaly mới!
+                cfg_high = {
+                    "thresholds": {
+                        "statistical": {
+                            "current_max_abs": {
+                                "eps": 8.0,
+                                "min_delta": 500.0,
+                                "warn_z": 3.0,
+                                "critical_z": 4.0,
+                            }
+                        }
+                    }
+                }
+                engine.run(store, config=cfg_high, rebuild=True)
+                self.assertFalse(any(a["metric_name"] == "current_max_abs" for a in store.list_anomalies()))
+                fb_unlinked = store.list_feedback()
+                self.assertEqual(len(fb_unlinked), 1)
+                self.assertIsNone(fb_unlinked[0]["anomaly_id"])
+                self.assertEqual(fb_unlinked[0]["label"], "maintenance")
+
+                engine.run(store, config=cfg_low, rebuild=True)
+                anoms_restored = store.list_anomalies()
+                restored_target = next(a for a in anoms_restored if a["metric_name"] == "current_max_abs")
+                self.assertEqual(restored_target["feedback_label"], "maintenance")
+                self.assertEqual(store.list_feedback()[0]["anomaly_id"], restored_target["id"])
 
     def test_process_lock_nonblocking_contends(self):
         with tempfile.TemporaryDirectory() as tmpdir:

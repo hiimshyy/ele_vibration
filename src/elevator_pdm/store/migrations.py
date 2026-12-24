@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 DDL_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
@@ -68,7 +68,12 @@ DDL_STATEMENTS = (
     )""",
     """CREATE TABLE IF NOT EXISTS anomaly_feedback (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        anomaly_id INTEGER NOT NULL REFERENCES anomalies(id) ON DELETE CASCADE,
+        anomaly_id INTEGER,
+        session_key TEXT,
+        car INTEGER,
+        detected_at TEXT,
+        detector_name TEXT,
+        metric_name TEXT,
         label TEXT NOT NULL CHECK (label IN ('true_positive', 'false_positive', 'maintenance', 'ignored')),
         note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
     )""",
@@ -89,14 +94,69 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
+def _migrate_anomaly_feedback(conn: sqlite3.Connection) -> None:
+    """Gỡ `ON DELETE CASCADE` khỏi `anomaly_feedback` và thêm cột định danh logic (R-M5)."""
+    cols = _column_names(conn, "anomaly_feedback")
+    fks = conn.execute("PRAGMA foreign_key_list(anomaly_feedback)").fetchall()
+    required_cols = {"session_key", "car", "detected_at", "detector_name", "metric_name"}
+    if not fks and required_cols.issubset(cols):
+        return
+    conn.execute(
+        """CREATE TABLE anomaly_feedback_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            anomaly_id INTEGER,
+            session_key TEXT,
+            car INTEGER,
+            detected_at TEXT,
+            detector_name TEXT,
+            metric_name TEXT,
+            label TEXT NOT NULL CHECK (label IN ('true_positive', 'false_positive', 'maintenance', 'ignored')),
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )"""
+    )
+    if required_cols.issubset(cols):
+        conn.execute(
+            """INSERT INTO anomaly_feedback_new (
+                id, anomaly_id, session_key, car, detected_at, detector_name, metric_name,
+                label, note, created_at
+            )
+            SELECT f.id, f.anomaly_id,
+                   COALESCE(f.session_key, a.session_key),
+                   COALESCE(f.car, a.car),
+                   COALESCE(f.detected_at, a.detected_at),
+                   COALESCE(f.detector_name, a.detector_name),
+                   COALESCE(f.metric_name, a.metric_name),
+                   f.label, f.note, f.created_at
+            FROM anomaly_feedback f
+            LEFT JOIN anomalies a ON a.id = f.anomaly_id"""
+        )
+    else:
+        conn.execute(
+            """INSERT INTO anomaly_feedback_new (
+                id, anomaly_id, session_key, car, detected_at, detector_name, metric_name,
+                label, note, created_at
+            )
+            SELECT f.id, f.anomaly_id,
+                   a.session_key, a.car, a.detected_at, a.detector_name, a.metric_name,
+                   f.label, f.note, f.created_at
+            FROM anomaly_feedback f
+            LEFT JOIN anomalies a ON a.id = f.anomaly_id"""
+        )
+    conn.execute("DROP TABLE anomaly_feedback")
+    conn.execute("ALTER TABLE anomaly_feedback_new RENAME TO anomaly_feedback")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_anomaly ON anomaly_feedback(anomaly_id)")
+
+
 def apply_migrations(conn: sqlite3.Connection) -> int:
-    """Cấu hình WAL/FK, tạo schema và nâng cấp DB v2 không phá dữ liệu cũ."""
+    """Cấu hình WAL/FK, tạo schema và nâng cấp DB không phá dữ liệu cũ."""
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     with conn:
         for statement in DDL_STATEMENTS:
             conn.execute(statement)
+        _migrate_anomaly_feedback(conn)
         if "created_at" not in _column_names(conn, "anomalies"):
             conn.execute("ALTER TABLE anomalies ADD COLUMN created_at TEXT")
             conn.execute("UPDATE anomalies SET created_at = detected_at WHERE created_at IS NULL")

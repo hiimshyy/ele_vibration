@@ -31,6 +31,10 @@ def compute_daily_health_and_drift(
     min_day_clean_trips: int = 10,
     drift_warn_z: float = 2.0,
     drift_crit_z: float = 3.5,
+    initial_ewma_by_car: Optional[dict[int, dict[str, Optional[float]]]] = None,
+    historical_peer_curr: Optional[dict[str, dict[int, float]]] = None,
+    historical_peer_dur: Optional[dict[str, dict[int, float]]] = None,
+    historical_daily_records: Optional[dict[tuple[int, str], DailyHealth]] = None,
 ) -> tuple[list[DailyHealth], list[AnomalyEvent]]:
     """Tổng hợp `DailyHealth` cho từng `(car, day_local)` và phát hiện trôi xu hướng (EWMA + peer)."""
     trips_by_car_day: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
@@ -50,16 +54,23 @@ def compute_daily_health_and_drift(
     daily_records: dict[tuple[int, str], DailyHealth] = {}
     daily_anomalies: list[AnomalyEvent] = []
 
-    # Dữ liệu phụ cho so sánh chéo Car 1 vs Car 2
+    # Dữ liệu phụ cho so sánh chéo Car 1 vs Car 2 (kết hợp ngày lịch sử nếu chạy incremental)
     peer_day_curr: dict[str, dict[int, float]] = defaultdict(dict)
+    if historical_peer_curr:
+        for d, cmap in historical_peer_curr.items():
+            peer_day_curr[d].update(cmap)
     peer_day_dur: dict[str, dict[int, float]] = defaultdict(dict)
+    if historical_peer_dur:
+        for d, cmap in historical_peer_dur.items():
+            peer_day_dur[d].update(cmap)
 
     for car in cars:
         days = sorted(day for c, day in trips_by_car_day if c == car)
+        prior = (initial_ewma_by_car or {}).get(car) or {}
         ewma_state: dict[str, Optional[float]] = {
-            "current": None,
-            "duration": None,
-            "vibration": None,
+            "current": prior.get("current"),
+            "duration": prior.get("duration"),
+            "vibration": prior.get("vibration"),
         }
 
         for day in days:
@@ -131,13 +142,17 @@ def compute_daily_health_and_drift(
             else:
                 trips_per_hour = float(total_trips)
 
+            day_peer_curr: Optional[float] = None
+            day_peer_dur: Optional[float] = None
             if clean_trips >= 20:
                 mc = _median(clean_currs)
                 md = _median(clean_durs)
                 if mc is not None and mc > 0:
                     peer_day_curr[day][car] = mc
+                    day_peer_curr = mc
                 if md is not None:
                     peer_day_dur[day][car] = md
+                    day_peer_dur = md
 
             # Cập nhật EWMA theo ngày khi đủ số chuyến sạch tối thiểu
             ewma_snapshot: dict[str, Optional[float]] = {}
@@ -220,6 +235,8 @@ def compute_daily_health_and_drift(
                     "ewma_current_z": ewma_snapshot.get("current"),
                     "ewma_duration_z": ewma_snapshot.get("duration"),
                     "ewma_vibration_z": ewma_snapshot.get("vibration"),
+                    "peer_clean_curr_med": day_peer_curr,
+                    "peer_clean_dur_med": day_peer_dur,
                 },
             )
 
@@ -240,6 +257,8 @@ def compute_daily_health_and_drift(
             r_val = ratios[d]
             for c in (1, 2):
                 rec = daily_records.get((c, d))
+                if rec is None and historical_daily_records is not None:
+                    rec = historical_daily_records.get((c, d))
                 if rec is not None:
                     rec.summary["peer_curr_ratio_c1_c2"] = r_val
                     rec.summary["peer_curr_ratio_median"] = med_ratio

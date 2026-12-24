@@ -99,31 +99,45 @@ class StatisticalDetector:
             )
 
         # ---- 1. Kênh Controller: Dòng điện đỉnh & trung bình (một phía dương) ----
-        # Phân phối dòng điện thang máy lệch phải mạnh vào giờ cao điểm (đầy khách) so với nền
-        # trung vị (1-2 khách). Yêu cầu vượt p99 thêm biên thực tế để tránh báo giả sát p99,
-        # và phân tầng INFO / WARNING / CRITICAL khi chưa có chuẩn hóa số hành khách.
+        # Đọc ngưỡng từ `thresholds.statistical.<metric>` (hỗ trợ `by_car` cho đặc tính
+        # tái sinh / đối trọng riêng của Car 1 vs Car 2). Nếu cấu hình cũ chỉ đặt ngưỡng
+        # phẳng `current_max_warn_raw` / `current_mean_warn_raw` mà chưa khai báo mục
+        # `thresholds.statistical.<metric>`, giữ đường tương thích ngược để không phá
+        # bộ test legacy.
         thresholds = ctx.config.get("thresholds") or {}
-        rules_thresholds = thresholds.get("rules") if isinstance(thresholds.get("rules"), dict) else thresholds
+        rules_thresholds = (
+            thresholds.get("rules")
+            if isinstance(thresholds.get("rules"), dict)
+            else thresholds
+        )
         load_unnormalized = trip.get("passenger_count_ext") is None
-        for metric, eps, min_delta, p99_m, warn_m, crit_m, warn_key, crit_key, label in (
+        for metric, legacy_defaults, warn_key, crit_key, label in (
             (
                 "current_max_abs",
-                15.0,
-                60.0,
-                25.0,
-                80.0,
-                130.0,
+                {
+                    "eps": 15.0,
+                    "min_delta": 60.0,
+                    "p99_margin": 25.0,
+                    "warn_margin": 80.0,
+                    "crit_margin": 130.0,
+                    "warn_z": 4.0,
+                    "critical_z": 8.0,
+                },
                 "current_max_warn_raw",
                 "current_max_crit_raw",
                 "Dòng điện đỉnh (8481 raw)",
             ),
             (
                 "current_mean_abs",
-                12.0,
-                50.0,
-                20.0,
-                65.0,
-                110.0,
+                {
+                    "eps": 12.0,
+                    "min_delta": 50.0,
+                    "p99_margin": 20.0,
+                    "warn_margin": 65.0,
+                    "crit_margin": 110.0,
+                    "warn_z": 4.0,
+                    "critical_z": 8.0,
+                },
                 "current_mean_warn_raw",
                 "current_mean_crit_raw",
                 "Dòng điện trung bình (8481 raw)",
@@ -138,32 +152,86 @@ class StatisticalDetector:
             )
             if bs is None:
                 continue
+
+            stat_cfg = ctx.metric_thresholds(metric, car=car)
+            has_legacy_floor = warn_key in rules_thresholds or crit_key in rules_thresholds
+            if not stat_cfg and has_legacy_floor:
+                eps = float(legacy_defaults["eps"])
+                min_delta = float(legacy_defaults["min_delta"])
+                p99_m = float(legacy_defaults["p99_margin"])
+                warn_m = float(legacy_defaults["warn_margin"])
+                crit_m = float(legacy_defaults["crit_margin"])
+                z = modified_z_score(val, bs.median, bs.mad, eps)
+                p99_gate = bs.p99 if bs.p99 is not None else bs.median
+                info_gate = p99_gate + max(p99_m, 0.12 * p99_gate)
+                if val - bs.median >= min_delta and val >= info_gate and z >= 4.0:
+                    warn_gate = p99_gate + max(warn_m, 0.30 * p99_gate)
+                    crit_gate = p99_gate + max(crit_m, 0.50 * p99_gate)
+                    warn_floor = float(rules_thresholds.get(warn_key, 0.0))
+                    crit_floor = float(rules_thresholds.get(crit_key, 0.0))
+                    if val >= crit_gate and z >= 8.0 and val >= crit_floor:
+                        sev = "CRITICAL"
+                    elif val >= warn_gate and z >= 5.5 and val >= warn_floor:
+                        sev = "WARNING"
+                    else:
+                        sev = "INFO" if load_unnormalized else "WARNING"
+                    load_note = (
+                        " (tải cao đơn lẻ, chưa chuẩn hóa số khách)"
+                        if sev == "INFO"
+                        else ""
+                    )
+                    emit(
+                        "controller",
+                        sev,
+                        z,
+                        metric,
+                        val,
+                        bs,
+                        f"Car {car} {label} tăng bất thường ({val:.1f} vs nền {bs.median:.1f}, "
+                        f"p99={p99_gate:.1f}, z={z:.2f}) ở {bs.regime_key}{load_note}.",
+                        {"load_unnormalized": load_unnormalized},
+                    )
+                continue
+
+            eps = float(stat_cfg.get("eps", 8.0 if metric == "current_max_abs" else 6.0))
+            min_delta = float(
+                stat_cfg.get("min_delta", 35.0 if metric == "current_max_abs" else 25.0)
+            )
+            warn_z = float(stat_cfg.get("warn_z", 3.0))
+            critical_z = float(stat_cfg.get("critical_z", 1000.0))
+            use_p99 = bool(stat_cfg.get("p99_gate", False))
+            p95_mult = float(stat_cfg.get("p95_mult", 0.0))
+            med_mult = float(stat_cfg.get("med_mult", 0.0))
+            warn_floor = float(stat_cfg.get("warn_floor", 0.0))
+            crit_floor = float(stat_cfg.get("crit_floor", 0.0))
+
+            p95_val = bs.p95 if bs.p95 is not None else bs.median
+            p99_val = bs.p99 if bs.p99 is not None else bs.median
             z = modified_z_score(val, bs.median, bs.mad, eps)
-            p99_gate = bs.p99 if bs.p99 is not None else bs.median
-            info_gate = p99_gate + max(p99_m, 0.12 * p99_gate)
-            if val - bs.median >= min_delta and val >= info_gate and z >= 4.0:
-                warn_gate = p99_gate + max(warn_m, 0.30 * p99_gate)
-                crit_gate = p99_gate + max(crit_m, 0.50 * p99_gate)
-                warn_floor = float(rules_thresholds.get(warn_key, 0.0))
-                crit_floor = float(rules_thresholds.get(crit_key, 0.0))
-                if val >= crit_gate and z >= 8.0 and val >= crit_floor:
-                    sev = "CRITICAL"
-                elif val >= warn_gate and z >= 5.5 and val >= warn_floor:
-                    sev = "WARNING"
-                else:
-                    sev = "INFO" if load_unnormalized else "WARNING"
-                load_note = " (tải cao đơn lẻ, chưa chuẩn hóa số khách)" if sev == "INFO" else ""
-                emit(
-                    "controller",
-                    sev,
-                    z,
-                    metric,
-                    val,
-                    bs,
-                    f"Car {car} {label} tăng bất thường ({val:.1f} vs nền {bs.median:.1f}, "
-                    f"p99={p99_gate:.1f}, z={z:.2f}) ở {bs.regime_key}{load_note}.",
-                    {"load_unnormalized": load_unnormalized},
-                )
+            if val - bs.median < min_delta or z < warn_z or val < warn_floor:
+                continue
+            if use_p99 and val <= p99_val:
+                continue
+            if p95_mult > 0.0 and val <= p95_val * p95_mult:
+                continue
+            if med_mult > 0.0 and val < bs.median * med_mult:
+                continue
+
+            if z >= critical_z and val > p99_val and val >= crit_floor:
+                sev = "CRITICAL"
+            else:
+                sev = "WARNING"
+            emit(
+                "controller",
+                sev,
+                z,
+                metric,
+                val,
+                bs,
+                f"Car {car} {label} tăng bất thường ({val:.1f} vs nền {bs.median:.1f}, "
+                f"p95={p95_val:.1f}, p99={p99_val:.1f}, z={z:.2f}) ở {bs.regime_key}.",
+                {"load_unnormalized": load_unnormalized},
+            )
 
         duration_cfg = ctx.metric_thresholds("duration_s")
         duration_eps = float(duration_cfg.get("eps", 1.5))
